@@ -550,6 +550,7 @@ const getDailyReportOverview = async (req, res, next) => {
         return {
           id: `T-${shaped.task_id}`,
           taskCode: `T-${shaped.task_id}`,
+          task_uuid: shaped.task_uuid, 
           classification,
           taskName: shaped.task_title || "—",
           ownerName: shaped.emp_name || shaped.emp_id || "—",
@@ -641,9 +642,73 @@ const getDailyReportOverview = async (req, res, next) => {
     return res.status(status).json(body);
   }
 };
+const getTaskNotes = async (req, res, next) => {
+  try {
+    const { task_uuid } = req.params;
+
+    if (!task_uuid) {
+      return res.status(400).json({
+        success: false,
+        message: "task_uuid is required",
+      });
+    }
+
+    const uatToken = getUatToken(req.user?.emp_id);
+    if (!uatToken) {
+      return res.status(401).json({
+        success: false,
+        message:
+          "PMS session not found or expired. Please log in again to refresh your PMS access.",
+      });
+    }
+
+    const raw = await pmsGet(
+      uatToken,
+      `/api/pms/getNotsByTaskID/${encodeURIComponent(task_uuid)}`,
+    );
+
+    // PMS returns { notes: [...] }. Normalize defensively in case shape changes.
+    const rawNotes = Array.isArray(raw?.notes)
+      ? raw.notes
+      : Array.isArray(raw?.data?.notes)
+        ? raw.data.notes
+        : Array.isArray(raw?.data)
+          ? raw.data
+          : [];
+
+    const notes = rawNotes
+      .map((n) => ({
+        noteId: n.task_note_id,
+        taskId: n.task_id,
+        description: n.description,
+        empName: n.emp_name || "—",
+        designation: n.designation || "—",
+        createdDate: n.created_date,
+        createdDateDisplay: formatDisplayDate(n.created_date),
+      }))
+      // newest first — PMS returns them unordered/descending by id, but sort to be safe
+      .sort((a, b) => {
+        const ta = a.createdDate ? new Date(a.createdDate).getTime() : 0;
+        const tb = b.createdDate ? new Date(b.createdDate).getTime() : 0;
+        return tb - ta;
+      });
+
+    return res.status(200).json({
+      success: true,
+      task_uuid,
+      count: notes.length,
+      notes,
+    });
+  } catch (err) {
+    console.error("❌ getTaskNotes error:", err.message);
+    const { status, body } = normalizePMSError(err);
+    return res.status(status).json(body);
+  }
+};
 
 module.exports = {
   fetchStoredPmsProjects,
   fetchProjectTasks,
   getDailyReportOverview,
+  getTaskNotes  
 };
