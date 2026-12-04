@@ -6,6 +6,7 @@ const {
   fetchStoredPmsProjects,
   fetchProjectTasks,
   getDailyReportOverview,
+  getTaskNotes
 } = require("../controller/dailyReport.controller");
 
 router.get("/stored-projects", authMiddleware, fetchStoredPmsProjects);
@@ -13,6 +14,8 @@ router.get("/stored-projects", authMiddleware, fetchStoredPmsProjects);
 router.get("/project-tasks", authMiddleware, fetchProjectTasks);
 
 router.get("/overview", authMiddleware, getDailyReportOverview);
+
+router.get("/notes/:task_uuid", authMiddleware, getTaskNotes);
 
 module.exports = router;
 /**
