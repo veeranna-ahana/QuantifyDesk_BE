@@ -19,7 +19,7 @@ async function getSkillsMap(uatToken) {
 
   if (!BASE) throw new Error('SKILL_FINDER_BASE_URL is not configured');
 
-  const url = `${BASE}/api/skill-finder/fetch-skills-by-empid-or-by-skillname`;
+  const url = `${BASE}/skill-finder/fetch-skills-by-empid-or-by-skillname`;
 
   const res = await axios.get(url, {
     headers: {
