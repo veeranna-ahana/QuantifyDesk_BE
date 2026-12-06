@@ -9,6 +9,10 @@ const {
 } = require("../../helpers/pmsHelper");
 const { getUatToken } = require("../../helpers/pmsTokenStore");
 const { query, masterQuery } = require("../config/db");
+const {
+  buildPmsLookupsByTitle,
+  resolveCurrentPmsProject,
+} = require("../../helpers/pmsVersioning");
 
 //fetchStoredPmsProjects fetches all PMS projects stored in Quantify's project_info table, classifies them by status, and returns counts and lists.
 const fetchStoredPmsProjects = async (req, res) => {
@@ -346,7 +350,7 @@ function dateOnlyUTC(value) {
   if (!value) return null;
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return null;
-  d.setUTCDate(d.getUTCDate() + 1);   
+  d.setUTCDate(d.getUTCDate() + 1);
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
@@ -355,7 +359,7 @@ function formatDisplayDate(value) {
   if (!value) return null;
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return null;
-  d.setUTCDate(d.getUTCDate() + 1);   
+  d.setUTCDate(d.getUTCDate() + 1);
   return `${String(d.getUTCDate()).padStart(2, "0")} ${MONTHS_SHORT[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 }
 
@@ -391,8 +395,10 @@ const getDailyReportOverview = async (req, res, next) => {
       });
     }
 
+    // project_title is needed by resolveCurrentPmsProject below — it's the only field PMS keeps
+    // stable across a version bump, so it's the match key used to re-point a stale project_id.
     const localRows = await query(
-      `SELECT project_info_id, project_id, project_code FROM project_info`,
+      `SELECT project_info_id, project_id, project_code, project_title FROM project_info`,
     );
 
     const emptyResponse = {
@@ -433,6 +439,38 @@ const getDailyReportOverview = async (req, res, next) => {
       pmsProjects.map((p) => [String(p.project_id ?? p.id ?? ""), p]),
     );
 
+    // ── Re-point any stale project_id's before using them below ───────────
+    // Same "project version" fix as the Dashboard/Projects list: PMS mints a brand-new
+    // project_id for every new approved version and flips the old one INACTIVE, so a
+    // project_info row imported before a version bump keeps pointing at a dead id until
+    // something corrects it — without this, that project would silently disappear from Daily
+    // Report entirely (its stale id resolves to nothing/INACTIVE in pmsByProjectId below). No
+    // extra PMS call needed — getAllProjects above already has everything resolveCurrentPmsProject
+    // needs.
+    if (pmsProjects.length) {
+      const pmsByTitle = buildPmsLookupsByTitle(pmsProjects);
+      await Promise.all(
+        localRows.map((row) =>
+          resolveCurrentPmsProject(row, pmsByProjectId, pmsByTitle),
+        ),
+      );
+    }
+
+    // ── Completed projects are excluded from Daily Report entirely ────────
+    // Per confirmed decision: Daily Report is for day-to-day task tracking, so a project whose
+    // current PMS version is COMPLETED has nothing left to report daily on and shouldn't clutter
+    // this screen (it's still visible everywhere else — Projects list, Dashboard, View). Filtered
+    // here, right after the version re-point above, so a completed project also never pays for
+    // the per-project getProjectDetails/task_info fan-out below.
+    const activeRows = localRows.filter((row) => {
+      const pmsProject = pmsByProjectId.get(String(row.project_id));
+      return String(pmsProject?.status || "").toUpperCase() !== "COMPLETED";
+    });
+
+    if (activeRows.length === 0) {
+      return res.status(200).json(emptyResponse);
+    }
+
     // ── Team size per project (distinct effort_estimate members), one bulk query ──
     const teamRows = await query(
       `SELECT project_info_id, COUNT(DISTINCT emp_id) AS cnt FROM effort_estimate GROUP BY project_info_id`,
@@ -443,14 +481,14 @@ const getDailyReportOverview = async (req, res, next) => {
 
     // ── Per-project PMS tasks + our task_info overlay, run in parallel ──
     const detailResults = await Promise.allSettled(
-      localRows.map((row) =>
+      activeRows.map((row) =>
         pmsGet(uatToken, "/api/pms/getProjectDetails", {
           projectId: row.project_id,
         }),
       ),
     );
     const taskInfoMaps = await Promise.all(
-      localRows.map((row) => getTaskInfoMapByPmsProjectId(row.project_id)),
+      activeRows.map((row) => getTaskInfoMapByPmsProjectId(row.project_id)),
     );
 
     const totals = {
@@ -462,7 +500,7 @@ const getDailyReportOverview = async (req, res, next) => {
       blockers: 0,
     };
 
-    const projects = localRows.map((row, index) => {
+    const projects = activeRows.map((row, index) => {
       const pmsProject = pmsByProjectId.get(String(row.project_id));
       const detailResult = detailResults[index];
       const { tasks: allPmsTasks } =
@@ -512,8 +550,9 @@ const getDailyReportOverview = async (req, res, next) => {
         const isLastCompleted = lastCompletedIds.has(shaped.task_id);
         const dueTodayFlag = dateOnlyUTC(shaped.planned_end_date) === date;
 
-        const classification = isLastCompleted
-          ? "LAST COMPLETED"
+        // "Last completed" is Quantify's own idea (not a PMS status), so it's a separate flag, not a label.
+        const classification = isCompleted
+          ? "COMPLETED"
           : hasDependency
             ? "BLOCKED"
             : isInProgress
@@ -550,7 +589,7 @@ const getDailyReportOverview = async (req, res, next) => {
         return {
           id: `T-${shaped.task_id}`,
           taskCode: `T-${shaped.task_id}`,
-          task_uuid: shaped.task_uuid, 
+          task_uuid: shaped.task_uuid,
           classification,
           taskName: shaped.task_title || "—",
           ownerName: shaped.emp_name || shaped.emp_id || "—",
@@ -571,6 +610,7 @@ const getDailyReportOverview = async (req, res, next) => {
           remarks: null,
           status: displayStatus,
           isBlocker: hasDependency && !isCompleted,
+          isLastCompleted,
           isDelayed: delayedFlag,
           isDueToday: dueTodayFlag,
         };
@@ -581,9 +621,7 @@ const getDailyReportOverview = async (req, res, next) => {
         inProgress: dayTasks.filter((t) => t.status === "In Progress").length,
         notStarted: dayTasks.filter((t) => t.status === "Not Started").length,
         totalCompleted: dayTasks.filter((t) => t.status === "Completed").length,
-        lastCompleted: dayTasks.filter(
-          (t) => t.classification === "LAST COMPLETED",
-        ).length,
+        lastCompleted: dayTasks.filter((t) => t.isLastCompleted).length,
         blockers: dayTasks.filter((t) => t.isBlocker).length,
         delayed: dayTasks.filter((t) => t.isDelayed).length,
         dueToday: dayTasks.filter((t) => t.isDueToday).length,
@@ -622,7 +660,7 @@ const getDailyReportOverview = async (req, res, next) => {
       success: true,
       date,
       metrics: {
-        totalProjects: localRows.length,
+        totalProjects: activeRows.length,
         notStartedTasks: totals.notStarted,
         inProgressTasks: totals.inProgress,
         lastCompleted: totals.lastCompleted,
@@ -710,5 +748,5 @@ module.exports = {
   fetchStoredPmsProjects,
   fetchProjectTasks,
   getDailyReportOverview,
-  getTaskNotes  
+  getTaskNotes,
 };

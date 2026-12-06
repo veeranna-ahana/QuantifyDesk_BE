@@ -13,6 +13,10 @@ const {
   healthBucketLabel,
   distributionBucketLabel,
 } = require("../../helpers/projectHealth");
+const {
+  buildPmsLookupsByTitle,
+  resolveCurrentPmsProject,
+} = require("../../helpers/pmsVersioning");
 
 const HOURS_PER_DAY = 8; // adjust if the org uses a different value
 
@@ -68,7 +72,9 @@ const HOURS_PER_DAY = 8; // adjust if the org uses a different value
 const getDashboardOverview = async (req, res, next) => {
   try {
     const localRows = await query(
-      `SELECT project_info_id, project_id, project_code
+      // project_title is needed by resolveCurrentPmsProject below (it's the only field PMS
+      // keeps stable across a version bump, so it's the match key for re-pointing a stale id).
+      `SELECT project_info_id, project_id, project_code, project_title
          FROM project_info
         ORDER BY project_info_id DESC`,
     );
@@ -135,6 +141,15 @@ const getDashboardOverview = async (req, res, next) => {
     const pmsByProjectId = new Map(
       pmsProjects.map((p) => [String(p.project_id || p.id), p]),
     );
+
+    if (pmsProjects.length) {
+      const pmsByTitle = buildPmsLookupsByTitle(pmsProjects);
+      await Promise.all(
+        localRows.map((row) =>
+          resolveCurrentPmsProject(row, pmsByProjectId, pmsByTitle),
+        ),
+      );
+    }
 
     // ── Our own units total per project (task_info.unit), one query ───────
     const unitRows = await query(
@@ -357,16 +372,52 @@ const getAllEmployeesUtilization = async (req, res) => {
     // Live project titles from PMS (one call, best-effort). Falls back to the title stored at
     // import time when PMS can't be reached or no longer lists the project.
     const pmsTitleById = new Map();
+    const correctedProjectIdByInfoId = new Map();
     const titleToken = getUatToken(req.user?.emp_id);
     if (titleToken) {
       try {
-        extractProjects(
+        const pmsProjects = extractProjects(
           await pmsGet(titleToken, "/api/pms/getAllProjects"),
-        ).forEach((p) =>
+        );
+        pmsProjects.forEach((p) =>
           pmsTitleById.set(
             String(p.project_id || p.id),
             p.project_title || p.title || null,
           ),
+        );
+
+        const pmsByProjectId = new Map(
+          pmsProjects.map((p) => [String(p.project_id || p.id), p]),
+        );
+        const pmsByTitle = buildPmsLookupsByTitle(pmsProjects);
+
+        const seenProjectInfoIds = new Set();
+        const uniqueProjectRows = [];
+        for (const r of rows) {
+          if (seenProjectInfoIds.has(r.project_info_id)) continue;
+          seenProjectInfoIds.add(r.project_info_id);
+          uniqueProjectRows.push({
+            project_info_id: r.project_info_id,
+            project_id: r.pms_project_id,
+            project_title: r.stored_title,
+          });
+        }
+
+        await Promise.all(
+          uniqueProjectRows.map(async (row) => {
+            const resolved = await resolveCurrentPmsProject(
+              row,
+              pmsByProjectId,
+              pmsByTitle,
+            );
+            correctedProjectIdByInfoId.set(row.project_info_id, row.project_id);
+            if (resolved) {
+              pmsTitleById.set(
+                String(row.project_id),
+                resolved.project_title || resolved.title || null,
+              );
+            }
+          }),
         );
       } catch (pmsErr) {
         console.error(
@@ -408,12 +459,19 @@ const getAllEmployeesUtilization = async (req, res) => {
         ),
       ];
 
+      // Corrected id, if this project's version had gone stale (resolved once above, per
+      // project_info_id) — falls back to the stored id when PMS wasn't reachable.
+      const correctedPmsProjectId =
+        correctedProjectIdByInfoId.get(r.project_info_id) || r.pms_project_id;
+
       emp.projects.push({
         project_info_id: r.project_info_id,
-        pms_project_id: r.pms_project_id,
+        pms_project_id: correctedPmsProjectId,
         project_code: r.project_code,
         project_title:
-          pmsTitleById.get(String(r.pms_project_id)) || r.stored_title || null,
+          pmsTitleById.get(String(correctedPmsProjectId)) ||
+          r.stored_title ||
+          null,
         project_category_code: r.project_category_code,
 
         // Kept for any existing caller still reading a single `role` string (first role, same
@@ -586,6 +644,33 @@ const getEmployeeUtilization = async (req, res) => {
         },
         projects: [],
       });
+    }
+
+    try {
+      const pmsProjects = extractProjects(
+        await pmsGet(uatToken, "/api/pms/getAllProjects"),
+      );
+      const pmsByProjectId = new Map(
+        pmsProjects.map((proj) => [String(proj.project_id || proj.id), proj]),
+      );
+      const pmsByTitle = buildPmsLookupsByTitle(pmsProjects);
+      await Promise.all(
+        rows.map(async (p) => {
+          const row = {
+            project_info_id: p.project_info_id,
+            project_id: p.pms_project_id,
+            project_title: p.stored_title,
+          };
+          await resolveCurrentPmsProject(row, pmsByProjectId, pmsByTitle);
+          p.pms_project_id = row.project_id; // feeds the fan-out below
+        }),
+      );
+    } catch (pmsErr) {
+      console.error(
+        "Employee utilization drill-down: PMS version check failed:",
+        pmsErr.message,
+      );
+      // Falls through using each row's stored project_id, same as before this fix.
     }
 
     const enriched = await Promise.all(
