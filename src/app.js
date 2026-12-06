@@ -47,7 +47,39 @@ app.get("/api/health", (req, res) => {
 const { getCustomers } = require("./controller/project.controller");
 const { authMiddleware } = require("./middleware/auth.middleware");
 
-app.use(cors());
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  : [];
+
+console.log("ALLOWED ORIGINS:", allowedOrigins);
+console.log("BACKEND PORT:", process.env.PORT);
+
+// const corsOptions = {
+//   origin: [
+//     "http://172.16.20.61:5173",
+//     "http://localhost:5173",
+//     "http://localhost:5173",
+//   ],
+//   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+//   allowedHeaders: ["Content-Type", "Authorization", "x-user-role"],
+//   credentials: true,
+// };
+
+const corsOptions = {
+  origin(origin, callback) {
+    console.log("Incoming Origin:", origin);
+    console.log("Allowed Origins:", allowedOrigins);
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error("Origin is not allowed by CORS"));
+  },
+  credentials: true,
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 app.use("/api/auth", authRoutes);
@@ -74,7 +106,7 @@ app.use("/api/daily-reports", dailyReportsRoutes);
 app.use("/api/hrms", timesheetHrmsRoutes);
 app.use("/api/employees", memberDetailsRoutes);
 app.use("/api/skills", skillAnalyticsRoutes);
-app.use("/api/timesheet", timesheetHRMSExportRoutes); 
+app.use("/api/timesheet", timesheetHRMSExportRoutes);
 // Global error handler
 app.use((err, req, res, next) => {
   console.error(err);

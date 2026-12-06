@@ -22,6 +22,14 @@ const {
   classifyProject,
   healthBucketLabel,
 } = require("../../helpers/projectHealth");
+const {
+  buildPmsLookupsByTitle,
+  resolveCurrentPmsProject,
+} = require("../../helpers/pmsVersioning");
+
+// PMS statuses a project can be imported/synced from. Shared between syncPmsProject's gate and
+// getPmsProjectIdByTitle's "exists but not importable" message, so the two never drift apart.
+const IMPORTABLE_PMS_STATUSES = ["APPROVED", "COMPLETED", "ON_HOLD"];
 
 // ============================================================================
 // Import Project — Step 1 (Project Info)
@@ -298,15 +306,47 @@ const getPmsProjectIdByTitle = async (req, res) => {
       });
     }
 
-    const raw = await pmsGet(uatToken, "/api/pms/getProjectIdByTitle", {
-      project_title,
-    });
-    const projects = extractProjects(raw);
-    const match = projects[0];
+    // PMS's own getProjectIdByTitle endpoint — confirmed against "ADM Training" (listed by
+    // getAllProjects with status INACTIVE, no other version) — doesn't resolve a title whose only
+    // existing version is INACTIVE; it actually throws an HTTP 404 for that case (not an empty 200
+    // body), which the outer catch below would otherwise turn into a blanket, misleading "Resource
+    // not found in PMS" (normalizePMSError's generic 404 message, via helpers/pmsHelper.js) — as
+    // if the title didn't exist in PMS at all. So this one call is wrapped in its own try/catch:
+    // on EITHER failure mode (a thrown 404, or a 200 with no real match), it falls through to the
+    // same getAllProjects + title-matching this app already uses elsewhere
+    // (helpers/pmsVersioning.js) to tell "title genuinely doesn't exist" apart from "title exists,
+    // just not in an importable status right now" and report the real one.
+    let match = null;
+    try {
+      const raw = await pmsGet(uatToken, "/api/pms/getProjectIdByTitle", {
+        project_title,
+      });
+      match = extractProjects(raw)[0] || null;
+    } catch (byTitleErr) {
+      console.warn(
+        `PMS getProjectIdByTitle failed for "${project_title}" (falling back to getAllProjects):`,
+        byTitleErr.message,
+      );
+    }
 
     if (!match?.project_id) {
-      return res.status(404).json({
-        message: `No PMS project found for title "${project_title}".`,
+      const allProjectsData = await pmsGet(uatToken, "/api/pms/getAllProjects");
+      const pmsProjects = extractProjects(allProjectsData);
+      const pmsByTitle = buildPmsLookupsByTitle(pmsProjects);
+      const anyVersion = pmsByTitle.get(project_title);
+
+      if (!anyVersion) {
+        return res.status(404).json({
+          message: `No PMS project found for title "${project_title}".`,
+        });
+      }
+
+      // Found via getAllProjects, so the title genuinely exists in PMS — just not in a status
+      // this app can resolve "the current project_id" against for import purposes.
+      return res.status(409).json({
+        message: `Project "${project_title}" is ${anyVersion.status || "Unknown"}.`,
+        pms_status: anyVersion.status || null,
+        project_id: anyVersion.project_id || null,
       });
     }
 
@@ -375,14 +415,15 @@ const syncPmsProject = async (req, res, next) => {
       });
     }
 
-    // Only an APPROVED PMS project can be imported — anything else (INACTIVE, ON_HOLD,
-    // WAITING_FOR_APPROVAL, REJECTED, COMPLETED, etc.) is rejected here, before any of its data
-    // is sent back, so the frontend never has PMS data to populate Steps 1-4 with in the first
-    // place (the popup + "no data populated" requirement is enforced by simply not returning it).
+    // Only a project in one of IMPORTABLE_PMS_STATUSES (module-level, above) can be imported —
+    // anything else (INACTIVE, WAITING_FOR_APPROVAL, REJECTED, etc.) is rejected here, before any
+    // of its data is sent back, so the frontend never has PMS data to populate Steps 1-4 with in
+    // the first place (the popup + "no data populated" requirement is enforced by simply not
+    // returning it).
     const pmsStatus = String(projectDetails.status || "").toUpperCase();
-    if (pmsStatus !== "APPROVED") {
+    if (!IMPORTABLE_PMS_STATUSES.includes(pmsStatus)) {
       return res.status(409).json({
-        message: `This PMS project's status is "${projectDetails.status || "Unknown"}" — only APPROVED projects can be synced/imported.`,
+        message: `This PMS project's status is "${projectDetails.status || "Unknown"}" — only ${IMPORTABLE_PMS_STATUSES.join(", ")} projects can be synced/imported.`,
         pms_status: projectDetails.status || null,
       });
     }
@@ -701,7 +742,7 @@ const createProjectInfo = async (req, res, next) => {
     // remark and allocation all come from PMS and are read-only here, never
     // persisted, same as task title/dates/status.
     for (const task of tasks) {
-      const { pms_task_id, emp_id, role, task_type, unit } = task;
+      const { pms_task_id, task_uuid, emp_id, role, task_type, unit } = task;
 
       if (!pms_task_id) {
         continue; // task_id is the only thing we can't do without
@@ -709,11 +750,12 @@ const createProjectInfo = async (req, res, next) => {
 
       await connection.execute(
         `INSERT INTO task_info
-           (project_info_id, task_id, emp_id, role, task_type, unit)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+           (project_info_id, task_id, task_uuid, emp_id, role, task_type, unit)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
           projectInfoId,
           pms_task_id,
+          task_uuid || null,
           emp_id || null,
           role || null,
           task_type || null,
@@ -836,6 +878,28 @@ const createProjectInfo = async (req, res, next) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────
+// PMS mints a brand-new project_id for every new VERSION of the same project
+// and flips the OLD id's status to INACTIVE (see getPmsProjectTitles above) —
+// project_title is the only thing that stays stable across versions. Our own
+// project_info.project_id is a plain stored snapshot, not re-resolved on its
+// own, so after a new version is approved in PMS, our row keeps pointing at
+// the now-INACTIVE old id forever and every PMS-sourced field (status, dates,
+// tasks, ...) silently goes stale — it does NOT error, it just shows the old
+// version's data.
+//
+// Fix: buildPmsLookupsByTitle/resolveCurrentPmsProject (imported above, from
+// ../../helpers/pmsVersioning — shared with quantifyDashboard.controller.js's
+// getDashboardOverview so the Dashboard self-corrects too) build a
+// title → "current version" lookup from this request's already-fetched PMS
+// project list, and for any local row whose stored project_id is missing or
+// INACTIVE in that list, re-point project_info.project_id at the new one.
+// project_info_id (our own key — what task_info/effort_estimate/
+// document_checklist/dashboard all actually join on) never changes, so none
+// of that history is lost; only the PMS-id snapshot column is corrected in
+// place.
+// ─────────────────────────────────────────────────────────────────────────
+
+// ─────────────────────────────────────────────────────────────────────────
 // GET /api/import-project
 // Powers the Projects table/listing screen for imported projects. Our DB
 // only ever stores project_id (the PMS ID) + fields we own — never the
@@ -883,40 +947,48 @@ const getImportedProjects = async (req, res, next) => {
     const pmsByProjectId = new Map(
       pmsProjects.map((p) => [String(p.project_id || p.id), p]),
     );
+    const pmsByTitle = buildPmsLookupsByTitle(pmsProjects);
 
-    const projects = localRows.map((row) => {
-      const pmsProject = pmsByProjectId.get(String(row.project_id));
+    const projects = await Promise.all(
+      localRows.map(async (row) => {
+        // Detects + applies a new-version project_id re-point before merging this row's live
+        // fields, so a project whose version changed in PMS shows the NEW version here, not the
+        // stale old one (see resolveCurrentPmsProject above).
+        const pmsProject = pmsProjects.length
+          ? await resolveCurrentPmsProject(row, pmsByProjectId, pmsByTitle)
+          : pmsByProjectId.get(String(row.project_id));
 
-      return {
-        project_info_id: row.project_info_id,
-        project_id: row.project_id,
-        // ── PMS-owned (live, falls back to the title stored at import time if the live PMS
-        // call failed above, or this row's project_id has since gone INACTIVE) ─────────────
-        project_title:
-          pmsProject?.project_title ||
-          pmsProject?.title ||
-          row.project_title ||
-          null,
-        customer_name: pmsProject?.customer_name || null,
-        status: pmsProject?.status || null,
-        planned_start_date: pmsProject?.planned_start_date || null,
-        planned_end_date: pmsProject?.planned_end_date || null,
-        actual_start_date: pmsProject?.actual_start_date || null,
-        actual_end_date: pmsProject?.actual_end_date || null,
-        description: pmsProject?.description || null,
-        // Confirmed against a real getAllProjects response: project_coordinator is present
-        // on list items too (not just getProjectDetails), and maps to the Projects table's
-        // "Owner" column.
-        project_coordinator: pmsProject?.project_coordinator || null,
-        // ── Locally owned ─────────────────────────────────────────────
-        project_type: row.project_type,
-        nbd_id: row.nbd_id,
-        o2d_id: row.o2d_id,
-        project_code: row.project_code,
-        sub_category: row.sub_category,
-        created_at: row.created_at,
-      };
-    });
+        return {
+          project_info_id: row.project_info_id,
+          project_id: row.project_id,
+          // ── PMS-owned (live, falls back to the title stored at import time if the live PMS
+          // call failed above, or this row's project_id has since gone INACTIVE) ─────────────
+          project_title:
+            pmsProject?.project_title ||
+            pmsProject?.title ||
+            row.project_title ||
+            null,
+          customer_name: pmsProject?.customer_name || null,
+          status: pmsProject?.status || null,
+          planned_start_date: pmsProject?.planned_start_date || null,
+          planned_end_date: pmsProject?.planned_end_date || null,
+          actual_start_date: pmsProject?.actual_start_date || null,
+          actual_end_date: pmsProject?.actual_end_date || null,
+          description: pmsProject?.description || null,
+          // Confirmed against a real getAllProjects response: project_coordinator is present
+          // on list items too (not just getProjectDetails), and maps to the Projects table's
+          // "Owner" column.
+          project_coordinator: pmsProject?.project_coordinator || null,
+          // ── Locally owned ─────────────────────────────────────────────
+          project_type: row.project_type,
+          nbd_id: row.nbd_id,
+          o2d_id: row.o2d_id,
+          project_code: row.project_code,
+          sub_category: row.sub_category,
+          created_at: row.created_at,
+        };
+      }),
+    );
 
     return res.status(200).json({ projects });
   } catch (err) {
@@ -970,6 +1042,41 @@ const getProjectView = async (req, res, next) => {
 
     const project = projectRows[0];
 
+    // Loaded BEFORE the PMS calls below on purpose (see the backfill-before-switch comment
+    // further down) — task_uuid is PMS's stable per-task identifier across versions (unlike
+    // task_id, which PMS mints fresh for every task whenever a project version changes —
+    // confirmed against real PMS responses: same task, same task_uuid, different task_id after a
+    // version bump). Having these rows in hand before we touch PMS lets us backfill task_uuid
+    // from the OLD version's tasksDetails — the one and only moment that data is still
+    // reachable — before project_id gets re-pointed at the new version below.
+    const taskInfoRows = await query(
+      `SELECT task_id, task_uuid, emp_id, role, task_type, unit
+         FROM task_info
+        WHERE project_info_id = ?`,
+      [projectInfoId],
+    );
+
+    // Opportunistic, non-fatal housekeeping against whatever tasksDetails snapshot we currently
+    // have — matches each live PMS task to a task_info row by its CURRENT task_id and fills in
+    // task_uuid if that row doesn't have one yet. Called twice below: once against the OLD
+    // version's tasksDetails (if the stored project_id turns out to be stale) — because that's
+    // the only remaining way to recover task_uuid for rows whose task_id belongs to a version PMS
+    // is about to make unreachable — and again against whatever tasksDetails we end up rendering
+    // with, so a project that was never stale still gets its legacy rows backfilled over time.
+    function backfillTaskUuidsFrom(tasksSnapshot) {
+      const updates = [];
+      for (const t of tasksSnapshot || []) {
+        const tid = String(t.task_id ?? "");
+        if (!tid || !t.task_uuid) continue;
+        const row = taskInfoRows.find((r) => String(r.task_id) === tid);
+        if (row && !row.task_uuid) {
+          row.task_uuid = t.task_uuid; // keep in-memory row in sync immediately
+          updates.push({ taskId: tid, uuid: t.task_uuid });
+        }
+      }
+      return updates;
+    }
+
     // One PMS call serves the Project Info tab AND the Task Info tab —
     // getProjectDetails already returns projectDetails, milestoneDetails
     // and tasksDetails together, same as pms-sync.
@@ -979,6 +1086,7 @@ const getProjectView = async (req, res, next) => {
     let projectDetails = null;
     let milestoneDetails = [];
     let tasksDetails = [];
+    let uuidBackfills = [];
 
     if (uatToken) {
       try {
@@ -989,6 +1097,63 @@ const getProjectView = async (req, res, next) => {
         projectDetails = data?.projectDetails || null;
         milestoneDetails = data?.milestoneDetails || [];
         tasksDetails = data?.tasksDetails || [];
+
+        // Stored project_id came up empty or INACTIVE — PMS has likely minted a new version
+        // (new project_id, flipping the old one INACTIVE) since we imported/last viewed this
+        // project. One extra PMS call (getAllProjects), ONLY on this path, resolves the current
+        // project_id by matching project_title, re-points project_info in place (same helper
+        // getImportedProjects uses), and re-fetches getProjectDetails with the corrected id —
+        // so Task Info/Effort Estimate/Document Checklist (all keyed on project_info_id, not
+        // project_id) immediately see the new version's live data too.
+        const isStale =
+          !projectDetails ||
+          String(projectDetails.status || "").toUpperCase() === "INACTIVE";
+        if (isStale && project.project_title) {
+          // CRITICAL ordering: backfill task_uuid from the OLD snapshot (`tasksDetails` as fetched
+          // above, by the now-stale project_id) BEFORE it gets overwritten below. PMS still serves
+          // a full tasksDetails payload (task_uuid included) for an INACTIVE project id — this is
+          // the only chance to capture it for rows whose task_id belongs to this now-dead version.
+          // Skipping this step is exactly what would orphan Role/Task Type/Unit entered against a
+          // project that had already changed version before this fix was deployed.
+          uuidBackfills.push(...backfillTaskUuidsFrom(tasksDetails));
+
+          const allProjectsData = await pmsGet(
+            uatToken,
+            "/api/pms/getAllProjects",
+          );
+          const pmsProjects =
+            allProjectsData?.projects || allProjectsData || [];
+          const pmsByProjectId = new Map(
+            (Array.isArray(pmsProjects) ? pmsProjects : []).map((p) => [
+              String(p.project_id),
+              p,
+            ]),
+          );
+          const pmsByTitle = buildPmsLookupsByTitle(
+            Array.isArray(pmsProjects) ? pmsProjects : [],
+          );
+          const latest = await resolveCurrentPmsProject(
+            project,
+            pmsByProjectId,
+            pmsByTitle,
+          );
+          if (
+            latest &&
+            String(latest.project_id) !== String(project.project_id)
+          ) {
+            // resolveCurrentPmsProject already updated project.project_id in place.
+          }
+          if (project.project_id) {
+            const refetched = await pmsGet(
+              uatToken,
+              "/api/pms/getProjectDetails",
+              { projectId: project.project_id },
+            );
+            projectDetails = refetched?.projectDetails || projectDetails;
+            milestoneDetails = refetched?.milestoneDetails || milestoneDetails;
+            tasksDetails = refetched?.tasksDetails || tasksDetails;
+          }
+        }
       } catch (pmsErr) {
         console.error(
           "Error fetching PMS project details for view:",
@@ -1071,15 +1236,79 @@ const getProjectView = async (req, res, next) => {
     };
 
     // ── Task Info tab ────────────────────────────────────────────────────
-    const taskInfoRows = await query(
-      `SELECT task_id, emp_id, role, task_type, unit
-         FROM task_info
-        WHERE project_info_id = ?`,
-      [projectInfoId],
-    );
+    // taskInfoRows was already loaded above (before the PMS calls), so it reflects the state AFTER
+    // the pre-switch backfill ran (if the project turned out to be stale) — rows matched by their
+    // old task_id already have task_uuid filled in now, even though that task_id belongs to a
+    // version PMS has since replaced.
     const taskInfoByTaskId = new Map(
       taskInfoRows.map((row) => [String(row.task_id), row]),
     );
+    const taskInfoByUuid = new Map(
+      taskInfoRows
+        .filter((row) => row.task_uuid)
+        .map((row) => [row.task_uuid, row]),
+    );
+
+    // Two kinds of task_info housekeeping against the FINAL tasksDetails (the new version's, if a
+    // switch happened above; otherwise whatever was fetched the one time), both opportunistic and
+    // non-fatal (a failure here never breaks the Task Info tab — it just means the remap/backfill
+    // is retried next load):
+    //  - remap: a task_info row matched by task_uuid but NOT by task_id — its stored task_id is
+    //    stale (last version's id), so we point it at the task's current task_id. This is what
+    //    actually recovers Role/Task Type/Unit after a version bump — relies on task_uuid having
+    //    been captured either here, on a prior load, or (for a project that just went stale this
+    //    load) by the pre-switch backfill above.
+    //  - backfill: a task_info row matched by task_id but has no stored task_uuid yet — record it
+    //    now, while we have the live PMS task in hand, so a FUTURE version bump can find it.
+    const taskRemaps = []; // { oldTaskId, newTaskId }
+    uuidBackfills.push(...backfillTaskUuidsFrom(tasksDetails));
+    for (const t of tasksDetails) {
+      const taskId = String(t.task_id ?? "");
+      if (!taskId) continue;
+      if (taskInfoByTaskId.has(taskId)) continue;
+      if (t.task_uuid && taskInfoByUuid.has(t.task_uuid)) {
+        const row = taskInfoByUuid.get(t.task_uuid);
+        const oldTaskId = String(row.task_id);
+        if (oldTaskId !== taskId) {
+          taskRemaps.push({ oldTaskId, newTaskId: taskId });
+          row.task_id = taskId; // keep the in-memory row in sync
+          // Keep the in-memory lookups in sync so the task-mapping loop below (which reads
+          // taskInfoByTaskId by the NEW task_id) finds this row's Role/Task Type/Unit.
+          taskInfoByTaskId.set(taskId, row);
+        }
+      }
+    }
+    if (taskRemaps.length || uuidBackfills.length) {
+      try {
+        // Backfills MUST be written before remaps: a pre-switch backfill targets a row by its
+        // OLD task_id (`WHERE task_id = ?`), and a remap below changes that very column's value —
+        // writing the backfill first means it lands on the row while it's still addressable by
+        // that old task_id; writing it after would silently match 0 rows (the UPDATE is a no-op,
+        // not an error) and leave task_uuid NULL until the next load re-discovers it.
+        for (const { taskId, uuid } of uuidBackfills) {
+          await query(
+            `UPDATE task_info SET task_uuid = ? WHERE project_info_id = ? AND task_id = ? AND task_uuid IS NULL`,
+            [uuid, projectInfoId, taskId],
+          );
+        }
+        for (const { oldTaskId, newTaskId } of taskRemaps) {
+          await query(
+            `UPDATE task_info SET task_id = ? WHERE project_info_id = ? AND task_id = ?`,
+            [newTaskId, projectInfoId, oldTaskId],
+          );
+          console.log(
+            `project_info_id=${projectInfoId}: task_info task_id ${oldTaskId} -> ${newTaskId} (matched by task_uuid, new PMS version)`,
+          );
+        }
+      } catch (remapErr) {
+        console.error(
+          `Failed to remap/backfill task_info for project_info_id=${projectInfoId}:`,
+          remapErr.message,
+        );
+        // Non-fatal — the in-memory taskInfoByTaskId map above is already corrected for this
+        // request's response either way, so the tab still shows the right values this time.
+      }
+    }
 
     // Confirmed against the real PMS sample: a task links to its milestone
     // via `project_milestone_id` (matching the milestone's `milestone_id`),
@@ -1132,6 +1361,9 @@ const getProjectView = async (req, res, next) => {
 
         return {
           task_id: taskId,
+          // PMS's stable per-task id, surfaced so the frontend can send it back on save and
+          // keep matching this task's task_info row across future version bumps.
+          task_uuid: t.task_uuid || null,
           // ── PMS-owned (live, never persisted by us) ──────────────────
           task_title: t.task_title || null,
           owner: t.emp_name || t.emp_id || null,
@@ -1694,16 +1926,19 @@ const updateProjectInfo = async (req, res, next) => {
 
     // ── task_info (upsert) ───────────────────────────────────────────────
     for (const task of Array.isArray(tasks) ? tasks : []) {
-      const { pms_task_id, emp_id, role, task_type, unit } = task;
+      const { pms_task_id, task_uuid, emp_id, role, task_type, unit } = task;
 
       if (!pms_task_id) {
         continue;
       }
 
       await connection.execute(
-        `INSERT INTO task_info (project_info_id, task_id, emp_id, role, task_type, unit)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO task_info (project_info_id, task_id, task_uuid, emp_id, role, task_type, unit)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
+           -- COALESCE so an older client/payload that doesn't send task_uuid never wipes one
+           -- we already stored (e.g. backfilled by getProjectView) with a null.
+           task_uuid = COALESCE(VALUES(task_uuid), task_uuid),
            emp_id = VALUES(emp_id),
            role = VALUES(role),
            task_type = VALUES(task_type),
@@ -1711,6 +1946,7 @@ const updateProjectInfo = async (req, res, next) => {
         [
           projectInfoId,
           pms_task_id,
+          task_uuid || null,
           emp_id || null,
           role || null,
           task_type || null,
