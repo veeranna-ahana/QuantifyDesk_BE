@@ -1,6 +1,17 @@
 # QuantifyDesk_BE
 Backend code we will manage here
 
+## Docker
+
+Build and run the backend from this directory:
+
+```sh
+docker build -t quantifydesk-be .
+docker run --name quantifydesk-be --env-file .env -p 5000:5000 quantifydesk-be
+```
+
+Provide the existing application environment through `--env-file` or your deployment platform; the image does not contain `.env` files. If `PORT` is set to a value other than `5000`, publish that container port instead.
+
 ## Application Monitoring
 
 - `GET /metrics` exposes Prometheus-format application, process, system, runtime, HTTP, and security metrics. Restrict access to this endpoint to the monitoring network.

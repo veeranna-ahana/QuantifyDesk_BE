@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+node_modules
+**/node_modules
+loggers
+logs
+coverage
+dist
+uploads
+tempUploads
+npm-debug.log*
