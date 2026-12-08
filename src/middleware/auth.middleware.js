@@ -1,11 +1,37 @@
 const jwt = require("jsonwebtoken");
 
+// #AMS STARTED
+const monitoring = require("../../monitoring");
+
+function startAuthObservation(req) {
+  const monitor = monitoring.getMonitor();
+  return {
+    monitor,
+    observation: monitor ? monitor.security.observeStart(req) : null,
+  };
+}
+
+function finishAuthObservation(context, outcome, reason) {
+  if (!context.monitor) return;
+  context.monitor.security.observeAttempt(context.observation, outcome);
+  if (outcome === "success") {
+    context.monitor.security.observeSuccess();
+  } else {
+    context.monitor.security.observeFailure(reason);
+  }
+}
+// #AMS ENDED
+
 // ─────────────────────────────────────────────────────────────────────────────
 // authMiddleware
 // Verifies JWT and attaches decoded payload to req.user.
 // Use on ALL protected routes.
 // ─────────────────────────────────────────────────────────────────────────────
 const authMiddleware = (req, res, next) => {
+  // #AMS STARTED
+  const amsObservation = startAuthObservation(req);
+  // #AMS ENDED
+
   // console.log("URL:", req.originalUrl);
   // console.log("Method:", req.method);
   // console.log("Headers:", req.headers);
@@ -16,6 +42,9 @@ const authMiddleware = (req, res, next) => {
     console.warn(
       "⚠️ Auth middleware: Authorization header missing or malformed",
     );
+    // #AMS STARTED
+    finishAuthObservation(amsObservation, "failure", "missing_token");
+    // #AMS ENDED
     return res
       .status(401)
       .json({ message: "Authorization token missing or malformed." });
@@ -28,11 +57,17 @@ const authMiddleware = (req, res, next) => {
     const secret =
       process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET || "dev_secret";
     const decoded = jwt.verify(token, secret);
+    // #AMS STARTED
+    finishAuthObservation(amsObservation, "success", "success");
+    // #AMS ENDED
     // console.log("Auth middleware: Token verified successfully for user:", decoded.emp_id);
     req.user = decoded;
     // console.log("Auth middleware: Token verified for user:", decoded.emp_id);
     return next();
   } catch (err) {
+    // #AMS STARTED
+    finishAuthObservation(amsObservation, "failure", "invalid_token");
+    // #AMS ENDED
     console.error(" Auth middleware: Token verification failed:", err.message);
     return res.status(401).json({ message: "Invalid or expired token." });
   }

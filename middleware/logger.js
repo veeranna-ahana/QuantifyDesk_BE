@@ -59,4 +59,64 @@ function errorLog(endpoint, error) {
   );
 }
 
-module.exports = { infoLog, errorLog };
+// #AMS STARTED
+function redactAmsText(value) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(
+      /\b(password|passwd|secret|token|authorization|api[_-]?key)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1$2[REDACTED]",
+    )
+    .replace(/(https?:\/\/)[^/@\s:]+:[^/@\s]+@/gi, "$1[REDACTED]@");
+}
+
+function logAmsRequest(entry) {
+  const safeEntry = {
+    event: "http_request",
+    request_id: entry.request_id,
+    method: entry.method,
+    route: entry.route,
+    status_code: entry.status_code,
+    duration_ms: entry.duration_ms,
+    outcome: entry.outcome,
+  };
+
+  if (entry.status_code >= 500) return errorLogger.error(safeEntry);
+  if (entry.status_code >= 400) return infoLogger.warn(safeEntry);
+  return infoLogger.info(safeEntry);
+}
+
+function logAmsError(error, metadata = {}) {
+  const exception =
+    error && typeof error === "object" ? error : { message: String(error) };
+  const safeMetadata = {};
+  for (const key of ["request_id", "method", "route", "status_code", "signal", "port"]) {
+    if (metadata[key] !== undefined) safeMetadata[key] = metadata[key];
+  }
+
+  const stack = exception.stack
+    ? redactAmsText(exception.stack)
+    : undefined;
+  errorLogger.error({
+    ...safeMetadata,
+    event: metadata.event || "http_exception",
+    exception: {
+      name: redactAmsText(exception.name || "Error"),
+      message: redactAmsText(exception.message || String(error)),
+      ...(stack ? { stack } : {}),
+    },
+  });
+}
+// #AMS ENDED
+
+module.exports = {
+  infoLog,
+  errorLog,
+  // #AMS STARTED
+  infoLogger,
+  errorLogger,
+  logAmsRequest,
+  logAmsError,
+  redactAmsText,
+  // #AMS ENDED
+};

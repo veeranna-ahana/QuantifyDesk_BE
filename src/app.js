@@ -26,6 +26,40 @@ const skillAnalyticsRoutes = require("./routes/skills.routes");
 const timesheetHRMSExportRoutes = require("./routes/timesheetHRMS.routes"); // Import the timesheetHRMS routes
 
 const app = express();
+
+// #AMS STARTED
+const monitoring = require("../monitoring");
+const {
+  infoLogger,
+  errorLogger,
+  logAmsError,
+} = require("../middleware/logger");
+const requestLogger = require("./middleware/requestLogger");
+
+const monitor = monitoring.initialize({
+  application: process.env.APP_NAME || "quantifydesk-backend",
+  environment: process.env.APP_ENV || process.env.NODE_ENV || "unknown",
+  version: process.env.APP_VERSION || require("../package.json").version,
+  instance: process.env.APP_INSTANCE,
+  metricsPath: process.env.METRICS_PATH || "/metrics",
+  enabled: process.env.METRICS_ENABLED,
+  collectionIntervalMs: process.env.METRICS_COLLECTION_INTERVAL_MS || 15000,
+  collectors: {
+    database: false,
+  },
+});
+
+monitor.winston(infoLogger);
+monitor.winston(errorLogger);
+app.locals.amsReady = false;
+app.use(
+  monitor.http.middleware({
+    exclusions: [monitor.metrics.path, "/api/health", "/ready"],
+  }),
+);
+app.use(requestLogger);
+// #AMS ENDED
+
 // Dummy Test API
 app.get("/", (req, res) => {
   res.status(200).json({
@@ -44,6 +78,18 @@ app.get("/api/health", (req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// #AMS STARTED
+app.get("/ready", (req, res) => {
+  const ready = app.locals.amsReady === true;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? "ready" : "not_ready",
+  });
+});
+
+app.get(monitor.metrics.path, monitor.metrics.handler());
+// #AMS ENDED
+
 const { getCustomers } = require("./controller/project.controller");
 const { authMiddleware } = require("./middleware/auth.middleware");
 
@@ -109,7 +155,16 @@ app.use("/api/skills", skillAnalyticsRoutes);
 app.use("/api/timesheet", timesheetHRMSExportRoutes);
 // Global error handler
 app.use((err, req, res, next) => {
-  console.error(err);
+  // #AMS STARTED
+  logAmsError(err, {
+    request_id: req.id,
+    method: req.method,
+    route: req.route
+      ? `${req.baseUrl}${req.route.path}`
+      : req.baseUrl || "unmatched",
+    status_code: err.status || 500,
+  });
+  // #AMS ENDED
   res
     .status(err.status || 500)
     .json({ message: err.message || "Internal server error" });

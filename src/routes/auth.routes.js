@@ -4,8 +4,32 @@ const router  = express.Router();
 const { authMiddleware, adminOnly } = require('../middleware/auth.middleware');
 const { login }           = require('../controller/auth.controller');
 
+// #AMS STARTED
+const monitoring = require("../../monitoring");
+
+function observeLogin(req, res, next) {
+  const monitor = monitoring.getMonitor();
+  const observation = monitor ? monitor.security.observeStart(req) : null;
+
+  res.once("finish", () => {
+    if (!monitor) return;
+    const success = res.statusCode >= 200 && res.statusCode < 300;
+    const outcome = success ? "success" : "failure";
+    monitor.security.observeAttempt(observation, outcome);
+    if (success) {
+      monitor.security.observeSuccess();
+    } else {
+      monitor.security.observeFailure(`login_http_${res.statusCode}`);
+    }
+  });
+  next();
+}
+// #AMS ENDED
+
 // Public
-router.post('/login',    login);
+// #AMS STARTED
+router.post('/login', observeLogin, login);
+// #AMS ENDED
 
 // Admin only — only admins can create new user accounts
 // router.post('/register', authMiddleware, adminOnly, register);
