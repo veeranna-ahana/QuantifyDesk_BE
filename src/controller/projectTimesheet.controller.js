@@ -419,7 +419,7 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
     const includeEmpty = String(req.query.include_empty || '').toLowerCase() === 'true';
 
     // ─── 0. Optional filters ─────────────────────────────────────────────
-    const employeeNameFilter = String(req.query.employee_name || '').trim();
+    const employeeIdFilter   = String(req.query.employee_id || '').trim();
     const projectNameFilter  = String(req.query.project_name || '').trim();
     const categoryNameFilter = String(req.query.projectcategory_name || '').trim();
     const fromDateFilter     = String(req.query.from_date || '').trim(); // YYYY-MM-DD
@@ -430,11 +430,11 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
 
     let matchedEmployees = allEmployees;
 
-    // Optional employee_name filter (partial, case-insensitive)
-    if (employeeNameFilter) {
-      const needle = employeeNameFilter.toLowerCase();
-      matchedEmployees = matchedEmployees.filter((e) =>
-        String(e.Employee_Name || '').toLowerCase().includes(needle)
+    // Optional employee_id filter (exact, case-insensitive)
+    if (employeeIdFilter) {
+      const needle = employeeIdFilter.toLowerCase();
+      matchedEmployees = matchedEmployees.filter(
+        (e) => String(e.Employee_ID || '').trim().toLowerCase() === needle
       );
     }
 
@@ -611,7 +611,7 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
       success: true,
       filter: {
         applied: {
-          employee_name: employeeNameFilter || null,
+          employee_id: employeeIdFilter || null,
           project_name: projectNameFilter || null,
           projectcategory_name: categoryNameFilter || null,
           from_date: fromDateFilter || null,
