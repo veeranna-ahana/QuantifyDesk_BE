@@ -55,7 +55,7 @@ module.exports = router;
  *       - `status_distribution`: Active / Completed / On Hold / Delayed
  *         counts + percentages, same underlying classification as above
  *       - `delivery_performance`: one row per imported project — title
- *         (PMS live), code (ours), units (sum of our task_info.unit),
+ *         (PMS live), code (ours), task_count (PMS tasks),
  *         completion % (from that project's PMS tasks, one
  *         getProjectDetails call per project since PMS has no bulk
  *         milestones/tasks endpoint), risk (always null for now — PMS
@@ -123,7 +123,7 @@ module.exports = router;
  *                   project_id: "2"
  *                   project_title: "Core Banking Upgrade"
  *                   project_code: "KBL-042"
- *                   units: 8
+ *                   task_count: 12
  *                   completion_percentage: 82
  *                   risk: null
  *                   status: "On Track"
