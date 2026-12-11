@@ -135,9 +135,44 @@ async function fetchCategoryTimesheetsGroupedByEmployee(
     sql += ` AND from_date <= ?`; // overlap: row's start <= filter end
     params.push(toDateFilter);
   }
-  sql += ` ORDER BY employee_id, from_date`;
+  // Newest sync last per duplicate key
+  sql += ` ORDER BY employee_id, from_date, to_date, synced_at ASC, timesheet_id ASC`;
 
-  const rows = await query(sql, params);
+  const rawRows = await query(sql, params);
+
+  // ─── 2b. DEDUPE: keep latest sync per logical timesheet entry ──────────
+  // A "logical entry" = same employee + project + category + from_date + to_date.
+  // (number_of_hours is intentionally NOT part of the key — revisions that
+  //  change hours create a new row due to the unique constraint, and we
+  //  want only the newest of those revisions.)
+  const dedupeKey = (r) =>
+    [
+      String(r.employee_id ?? "").trim(),
+      String(r.project_code ?? "").trim(),
+      String(r.projectcategory_code ?? "").trim(),
+      String(r.from_date ?? "").slice(0, 10),
+      String(r.to_date ?? "").slice(0, 10),
+    ].join("|");
+
+  const latestByKey = new Map();
+  for (const r of rawRows) {
+    const k = dedupeKey(r);
+    const prev = latestByKey.get(k);
+    if (!prev) {
+      latestByKey.set(k, r);
+      continue;
+    }
+    const prevSynced = prev.synced_at ? new Date(prev.synced_at).getTime() : 0;
+    const currSynced = r.synced_at ? new Date(r.synced_at).getTime() : 0;
+    if (currSynced > prevSynced) {
+      latestByKey.set(k, r);
+    } else if (currSynced === prevSynced) {
+      const prevId = Number(prev.timesheet_id) || 0;
+      const currId = Number(r.timesheet_id) || 0;
+      if (currId > prevId) latestByKey.set(k, r);
+    }
+  }
+  const rows = [...latestByKey.values()];
 
   if (rows.length === 0) {
     return {
@@ -430,7 +465,6 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
 
     let matchedEmployees = allEmployees;
 
-    // Optional employee_id filter (exact, case-insensitive)
     if (employeeIdFilter) {
       const needle = employeeIdFilter.toLowerCase();
       matchedEmployees = matchedEmployees.filter(
@@ -470,16 +504,53 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
       params.push(`%${categoryNameFilter}%`);
     }
     if (fromDateFilter) {
-      sql += ` AND to_date >= ?`;   // overlap: row's end >= filter start
+      sql += ` AND to_date >= ?`;
       params.push(fromDateFilter);
     }
     if (toDateFilter) {
-      sql += ` AND from_date <= ?`; // overlap: row's start <= filter end
+      sql += ` AND from_date <= ?`;
       params.push(toDateFilter);
     }
-    sql += ` ORDER BY employee_id, projectcategory_code, from_date`;
+    // Order so the last row per duplicate key is the newest sync
+    sql += ` ORDER BY employee_id, projectcategory_code, from_date,
+                    to_date, synced_at ASC, timesheet_id ASC`;
 
-    const rows = await query(sql, params);
+    const rawRows = await query(sql, params);
+
+    // ─── 2b. DEDUPE: keep only the latest sync per logical timesheet entry
+    // A "logical entry" = same employee + project + category + from_date + to_date.
+    // (number_of_hours is intentionally NOT part of the key — revisions that
+    //  change hours create a new row due to the unique constraint, and we
+    //  want only the newest of those revisions.)
+    const dedupeKey = (r) =>
+      [
+        String(r.employee_id ?? '').trim(),
+        String(r.project_code ?? '').trim(),
+        String(r.projectcategory_code ?? '').trim(),
+        String(r.from_date ?? '').slice(0, 10),
+        String(r.to_date ?? '').slice(0, 10),
+      ].join('|');
+
+    const latestByKey = new Map();
+    for (const r of rawRows) {
+      const k = dedupeKey(r);
+      const prev = latestByKey.get(k);
+      if (!prev) {
+        latestByKey.set(k, r);
+        continue;
+      }
+      // Compare by synced_at, then timesheet_id as tiebreaker
+      const prevSynced = prev.synced_at ? new Date(prev.synced_at).getTime() : 0;
+      const currSynced = r.synced_at ? new Date(r.synced_at).getTime() : 0;
+      if (currSynced > prevSynced) {
+        latestByKey.set(k, r);
+      } else if (currSynced === prevSynced) {
+        const prevId = Number(prev.timesheet_id) || 0;
+        const currId = Number(r.timesheet_id) || 0;
+        if (currId > prevId) latestByKey.set(k, r);
+      }
+    }
+    const rows = [...latestByKey.values()];
 
     // Map HRMS records for metadata
     const hrmsById = new Map();
@@ -577,7 +648,6 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
       });
     }
 
-    // Sort: Employee name first, then by total hours descending
     results.sort((a, b) => {
       const nameCompare = String(a.employee_name).localeCompare(String(b.employee_name));
       if (nameCompare !== 0) return nameCompare;
@@ -644,25 +714,15 @@ const getProjectWiseSummary = async (req, res) => {
       });
     }
 
-    // ─── 2. Fetch HRMS Employees to filter for App Dev ───────────────────
+    // ─── 2. Fetch HRMS Employees (NO eligibility filter) ─────────────────
     const allEmployees = await fetchAllEmployeesFromHrms();
-    
-    const appDevEmpIds = allEmployees
-      .filter((e) => {
-        const dept = String(e.Name_of_Department || '').trim();
-        const status = String(e.Employee_Status || '').trim().toLowerCase();
-        const designation = String(e.Employee_Designation || '').toLowerCase();
 
-        return (
-          dept === 'Delivery' &&
-          status === 'active' &&
-          designation.includes('application development')
-        );
-      })
-      .map((e) => e.Employee_ID)
+    // Include every employee with an ID — no dept/status/designation filter
+    const empIds = allEmployees
+      .map((e) => String(e.Employee_ID || '').trim())
       .filter(Boolean);
 
-    if (appDevEmpIds.length === 0) {
+    if (empIds.length === 0) {
       return res.status(200).json({
         title: 'Project wise summary (App Dev)',
         totalRecords: 0,
@@ -670,26 +730,50 @@ const getProjectWiseSummary = async (req, res) => {
       });
     }
 
-    // ─── 3. Aggregate Timesheet Data (Filtered by App Dev IDs) ───────────
-    const placeholders = appDevEmpIds.map(() => '?').join(',');
+    // ─── 3. Fetch raw rows (dedupe happens in JS) ────────────────────────
+    const placeholders = empIds.map(() => '?').join(',');
 
-    const rows = await query(
-      `SELECT
-         projectcategory_code,
-         MAX(projectcategory_name) AS projectcategory_name,
-         MAX(project_code)         AS parent_project_code,
-         COUNT(DISTINCT employee_id) AS member_worked,
-         SUM(number_of_hours)        AS total_hours,
-         MIN(from_date)              AS first_date
-       FROM hrms_timesheet
-       WHERE projectcategory_code IS NOT NULL
-         AND TRIM(projectcategory_code) <> ''
-         AND projectcategory_code <> 'NA'
-         AND employee_id IN (${placeholders})  -- ✅ Filter by App Dev team
-       GROUP BY projectcategory_code
-       ORDER BY total_hours DESC`,
-      appDevEmpIds
+    const rawRows = await query(
+      `SELECT *
+         FROM hrms_timesheet
+        WHERE projectcategory_code IS NOT NULL
+          AND TRIM(projectcategory_code) <> ''
+          AND projectcategory_code <> 'NA'
+          AND employee_id IN (${placeholders})
+        ORDER BY projectcategory_code, from_date, to_date,
+                 synced_at ASC, timesheet_id ASC`,
+      empIds
     );
+
+    // ─── 3b. DEDUPE: keep latest sync per logical entry ──────────────────
+    const dedupeKey = (r) =>
+      [
+        String(r.employee_id ?? '').trim(),
+        String(r.project_code ?? '').trim(),
+        String(r.projectcategory_code ?? '').trim(),
+        String(r.from_date ?? '').slice(0, 10),
+        String(r.to_date ?? '').slice(0, 10),
+      ].join('|');
+
+    const latestByKey = new Map();
+    for (const r of rawRows) {
+      const k = dedupeKey(r);
+      const prev = latestByKey.get(k);
+      if (!prev) {
+        latestByKey.set(k, r);
+        continue;
+      }
+      const prevSynced = prev.synced_at ? new Date(prev.synced_at).getTime() : 0;
+      const currSynced = r.synced_at ? new Date(r.synced_at).getTime() : 0;
+      if (currSynced > prevSynced) {
+        latestByKey.set(k, r);
+      } else if (currSynced === prevSynced) {
+        const prevId = Number(prev.timesheet_id) || 0;
+        const currId = Number(r.timesheet_id) || 0;
+        if (currId > prevId) latestByKey.set(k, r);
+      }
+    }
+    const rows = [...latestByKey.values()];
 
     if (rows.length === 0) {
       return res.status(200).json({
@@ -699,56 +783,91 @@ const getProjectWiseSummary = async (req, res) => {
       });
     }
 
-    // ─── 4. Fetch PMS Projects for customer_name ─────────────────────────
+    // ─── 4. Aggregate in JS (per projectcategory_code) ───────────────────
+    const round2 = (n) => Math.round(n * 100) / 100;
+
+    const byCategory = new Map();
+    for (const r of rows) {
+      const code = r.projectcategory_code;
+      if (!byCategory.has(code)) {
+        byCategory.set(code, {
+          projectcategory_code: code,
+          projectcategory_name: r.projectcategory_name || null,
+          parent_project_code: r.project_code || null,
+          employees: new Set(),
+          total_hours: 0,
+          first_date: r.from_date || null,
+        });
+      }
+      const agg = byCategory.get(code);
+      // Keep a non-null name / parent code (prefer first non-null seen)
+      if (!agg.projectcategory_name && r.projectcategory_name) {
+        agg.projectcategory_name = r.projectcategory_name;
+      }
+      if (!agg.parent_project_code && r.project_code) {
+        agg.parent_project_code = r.project_code;
+      }
+      agg.employees.add(r.employee_id);
+      agg.total_hours += Number(r.number_of_hours) || 0;
+      if (r.from_date && (!agg.first_date || r.from_date < agg.first_date)) {
+        agg.first_date = r.from_date;
+      }
+    }
+
+    // ─── 5. Fetch PMS Projects for customer_name ─────────────────────────
     let pmsProjects = [];
     try {
       const rawPms = await pmsGet(uatToken, '/api/pms/getAllProjects');
-      pmsProjects = Array.isArray(rawPms?.projects) ? rawPms.projects : 
-                    Array.isArray(rawPms?.data?.projects) ? rawPms.data.projects : [];
+      pmsProjects = Array.isArray(rawPms?.projects)
+        ? rawPms.projects
+        : Array.isArray(rawPms?.data?.projects)
+        ? rawPms.data.projects
+        : [];
     } catch (err) {
       console.warn('⚠️ PMS getAllProjects failed, customer_name will be null:', err.message);
     }
 
-    // ─── 5. Merge and Format ─────────────────────────────────────────────
-    const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    
-    const projects = rows.map((r) => {
-      const code = r.projectcategory_code;
-      const hrmsName = String(r.projectcategory_name || '').toLowerCase();
+    // ─── 6. Merge and Format ─────────────────────────────────────────────
+    const monthNames = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December',
+    ];
 
-      // Customer name matching logic (from previous step)
-      const pmsProj = pmsProjects.find((p) => {
-        if (!p.project_title) return false;
-        const title = p.project_title.toLowerCase();
-        
-        if (title === hrmsName) return true;
-        if (title.includes(code.toLowerCase()) || hrmsName.includes(code.toLowerCase())) return true;
+    const projects = [...byCategory.values()]
+      .map((r) => {
+        const code = r.projectcategory_code;
+        const hrmsName = String(r.projectcategory_name || '').toLowerCase();
 
-        const cleanTitle = title.replace(/[^a-z0-9]/g, ' ');
-        const cleanHrms = hrmsName.replace(/[^a-z0-9]/g, ' ');
-        if (cleanTitle.includes('work quantify') && cleanHrms.includes('work quantify')) return true;
+        const pmsProj = pmsProjects.find((p) => {
+          if (!p.project_title) return false;
+          const title = p.project_title.toLowerCase();
+          if (title === hrmsName) return true;
+          if (title.includes(code.toLowerCase()) || hrmsName.includes(code.toLowerCase())) return true;
+          const cleanTitle = title.replace(/[^a-z0-9]/g, ' ');
+          const cleanHrms = hrmsName.replace(/[^a-z0-9]/g, ' ');
+          if (cleanTitle.includes('work quantify') && cleanHrms.includes('work quantify')) return true;
+          return false;
+        });
 
-        return false;
-      });
+        let firstMonthSeen = 'N/A';
+        if (r.first_date) {
+          const d = new Date(r.first_date);
+          if (!isNaN(d)) firstMonthSeen = monthNames[d.getMonth()];
+        }
 
-      let firstMonthSeen = 'N/A';
-      if (r.first_date) {
-        const d = new Date(r.first_date);
-        firstMonthSeen = monthNames[d.getMonth()];
-      }
+        return {
+          projectCode: code,
+          projectName: r.projectcategory_name,
+          customerName: pmsProj?.customer_name || null,
+          memberWorked: r.employees.size,
+          totalHours: round2(r.total_hours),
+          firstMonthSeen,
+          parentCategory: r.parent_project_code,
+        };
+      })
+      .sort((a, b) => b.totalHours - a.totalHours);
 
-      return {
-        projectCode: code,
-        projectName: r.projectcategory_name,
-        customerName: pmsProj?.customer_name || null,
-        memberWorked: Number(r.member_worked) || 0,
-        totalHours: Math.round((Number(r.total_hours) || 0) * 100) / 100,
-        firstMonthSeen,
-        parentCategory: r.parent_project_code,
-      };
-    });
-
-    // ─── 6. Response ─────────────────────────────────────────────────────
+    // ─── 7. Response ─────────────────────────────────────────────────────
     return res.status(200).json({
       title: 'Project wise summary (App Dev)',
       totalRecords: projects.length,
@@ -777,22 +896,14 @@ const getResourceBreakdown = async (req, res) => {
       });
     }
 
-    // ─── 2. Fetch App Dev Employees from HRMS ────────────────────────────
+    // ─── 2. Fetch HRMS Employees (NO eligibility filter) ─────────────────
     const allEmployees = await fetchAllEmployeesFromHrms();
-    
-    const appDevEmps = allEmployees.filter((e) => {
-      const dept = String(e.Name_of_Department || '').trim();
-      const status = String(e.Employee_Status || '').trim().toLowerCase();
-      const designation = String(e.Employee_Designation || '').toLowerCase();
 
-      return (
-        dept === 'Delivery' &&
-        status === 'active' &&
-        designation.includes('application development')
-      );
-    });
+    const empIds = allEmployees
+      .map((e) => String(e.Employee_ID || '').trim())
+      .filter(Boolean);
 
-    if (appDevEmps.length === 0) {
+    if (empIds.length === 0) {
       return res.status(200).json({
         title: 'Resource breakdown',
         totalRecords: 0,
@@ -800,33 +911,57 @@ const getResourceBreakdown = async (req, res) => {
       });
     }
 
-    const appDevEmpIds = appDevEmps.map((e) => e.Employee_ID).filter(Boolean);
-    const placeholders = appDevEmpIds.map(() => '?').join(',');
-
     // Map for quick name lookup
     const hrmsById = new Map();
-    for (const e of appDevEmps) {
-      hrmsById.set(String(e.Employee_ID).trim(), e);
+    for (const e of allEmployees) {
+      const id = String(e.Employee_ID || '').trim();
+      if (id) hrmsById.set(id, e);
     }
 
-    // ─── 3. Aggregate DB by (Employee + Project Category) ────────────────
-    const rows = await query(
-      `SELECT
-         projectcategory_code,
-         MAX(projectcategory_name) AS projectcategory_name,
-         MAX(project_code)         AS parent_project_code,
-         employee_id,
-         MAX(employee_name)        AS employee_name,
-         SUM(number_of_hours)      AS logged_hours
-       FROM hrms_timesheet
-       WHERE projectcategory_code IS NOT NULL
-         AND TRIM(projectcategory_code) <> ''
-         AND projectcategory_code <> 'NA'
-         AND employee_id IN (${placeholders})
-       GROUP BY projectcategory_code, employee_id
-       ORDER BY projectcategory_code, logged_hours DESC`,
-      appDevEmpIds
+    const placeholders = empIds.map(() => '?').join(',');
+
+    // ─── 3. Fetch raw rows (dedupe happens in JS) ────────────────────────
+    const rawRows = await query(
+      `SELECT *
+         FROM hrms_timesheet
+        WHERE projectcategory_code IS NOT NULL
+          AND TRIM(projectcategory_code) <> ''
+          AND projectcategory_code <> 'NA'
+          AND employee_id IN (${placeholders})
+        ORDER BY projectcategory_code, employee_id, from_date, to_date,
+                 synced_at ASC, timesheet_id ASC`,
+      empIds
     );
+
+    // ─── 3b. DEDUPE: keep latest sync per logical entry ──────────────────
+    const dedupeKey = (r) =>
+      [
+        String(r.employee_id ?? '').trim(),
+        String(r.project_code ?? '').trim(),
+        String(r.projectcategory_code ?? '').trim(),
+        String(r.from_date ?? '').slice(0, 10),
+        String(r.to_date ?? '').slice(0, 10),
+      ].join('|');
+
+    const latestByKey = new Map();
+    for (const r of rawRows) {
+      const k = dedupeKey(r);
+      const prev = latestByKey.get(k);
+      if (!prev) {
+        latestByKey.set(k, r);
+        continue;
+      }
+      const prevSynced = prev.synced_at ? new Date(prev.synced_at).getTime() : 0;
+      const currSynced = r.synced_at ? new Date(r.synced_at).getTime() : 0;
+      if (currSynced > prevSynced) {
+        latestByKey.set(k, r);
+      } else if (currSynced === prevSynced) {
+        const prevId = Number(prev.timesheet_id) || 0;
+        const currId = Number(r.timesheet_id) || 0;
+        if (currId > prevId) latestByKey.set(k, r);
+      }
+    }
+    const rows = [...latestByKey.values()];
 
     if (rows.length === 0) {
       return res.status(200).json({
@@ -836,51 +971,88 @@ const getResourceBreakdown = async (req, res) => {
       });
     }
 
-    // ─── 4. Fetch PMS Projects for customer_name ─────────────────────────
+    // ─── 4. Aggregate in JS (per projectcategory_code + employee_id) ─────
+    const round2 = (n) => Math.round(n * 100) / 100;
+
+    const byEmpProject = new Map();
+    for (const r of rows) {
+      const code = r.projectcategory_code;
+      const empId = r.employee_id;
+      const key = `${code}|${empId}`;
+
+      if (!byEmpProject.has(key)) {
+        byEmpProject.set(key, {
+          projectcategory_code: code,
+          projectcategory_name: r.projectcategory_name || null,
+          parent_project_code: r.project_code || null,
+          employee_id: empId,
+          employee_name: r.employee_name || null,
+          logged_hours: 0,
+        });
+      }
+      const agg = byEmpProject.get(key);
+      if (!agg.projectcategory_name && r.projectcategory_name) {
+        agg.projectcategory_name = r.projectcategory_name;
+      }
+      if (!agg.parent_project_code && r.project_code) {
+        agg.parent_project_code = r.project_code;
+      }
+      if (!agg.employee_name && r.employee_name) {
+        agg.employee_name = r.employee_name;
+      }
+      agg.logged_hours += Number(r.number_of_hours) || 0;
+    }
+
+    // ─── 5. Fetch PMS Projects for customer_name ─────────────────────────
     let pmsProjects = [];
     try {
       const rawPms = await pmsGet(uatToken, '/api/pms/getAllProjects');
-      pmsProjects = Array.isArray(rawPms?.projects) ? rawPms.projects : 
-                    Array.isArray(rawPms?.data?.projects) ? rawPms.data.projects : [];
+      pmsProjects = Array.isArray(rawPms?.projects)
+        ? rawPms.projects
+        : Array.isArray(rawPms?.data?.projects)
+        ? rawPms.data.projects
+        : [];
     } catch (err) {
       console.warn('⚠️ PMS getAllProjects failed, customer_name will be null:', err.message);
     }
 
-    // ─── 5. Merge and Format ─────────────────────────────────────────────
-    const resources = rows.map((r) => {
-      const code = r.projectcategory_code;
-      const hrmsName = String(r.projectcategory_name || '').toLowerCase();
+    // ─── 6. Merge and Format ─────────────────────────────────────────────
+    const resources = [...byEmpProject.values()]
+      .map((r) => {
+        const code = r.projectcategory_code;
+        const hrmsName = String(r.projectcategory_name || '').toLowerCase();
 
-      // Match project to PMS to get customer name
-      const pmsProj = pmsProjects.find((p) => {
-        if (!p.project_title) return false;
-        const title = p.project_title.toLowerCase();
-        
-        if (title === hrmsName) return true;
-        if (title.includes(code.toLowerCase()) || hrmsName.includes(code.toLowerCase())) return true;
+        const pmsProj = pmsProjects.find((p) => {
+          if (!p.project_title) return false;
+          const title = p.project_title.toLowerCase();
+          if (title === hrmsName) return true;
+          if (title.includes(code.toLowerCase()) || hrmsName.includes(code.toLowerCase())) return true;
+          const cleanTitle = title.replace(/[^a-z0-9]/g, ' ');
+          const cleanHrms = hrmsName.replace(/[^a-z0-9]/g, ' ');
+          if (cleanTitle.includes('work quantify') && cleanHrms.includes('work quantify')) return true;
+          return false;
+        });
 
-        const cleanTitle = title.replace(/[^a-z0-9]/g, ' ');
-        const cleanHrms = hrmsName.replace(/[^a-z0-9]/g, ' ');
-        if (cleanTitle.includes('work quantify') && cleanHrms.includes('work quantify')) return true;
+        const hrmsEmp = hrmsById.get(String(r.employee_id).trim()) || {};
 
-        return false;
+        return {
+          projectCode: code,
+          projectName: r.projectcategory_name,
+          customerName: pmsProj?.customer_name || null,
+          Emp_id: r.employee_id,
+          Emp_Name: hrmsEmp.Employee_Name || r.employee_name,
+          loggedHours: round2(r.logged_hours),
+          parentCategory: r.parent_project_code,
+        };
+      })
+      .sort((a, b) => {
+        // group by category, then by hours desc (mirrors original SQL ordering)
+        const cmpCat = String(a.projectCode).localeCompare(String(b.projectCode));
+        if (cmpCat !== 0) return cmpCat;
+        return b.loggedHours - a.loggedHours;
       });
 
-      // Ensure we have the latest HRMS data for the employee (in case DB is stale)
-      const hrmsEmp = hrmsById.get(String(r.employee_id).trim()) || {};
-
-      return {
-        projectCode: code,
-        projectName: r.projectcategory_name,
-        customerName: pmsProj?.customer_name || null,
-        Emp_id: r.employee_id,                                   // matching your requested shape
-        Emp_Name: hrmsEmp.Employee_Name || r.employee_name,      // fallback to DB name if HRMS missing
-        loggedHours: Math.round((Number(r.logged_hours) || 0) * 100) / 100,
-        parentCategory: r.parent_project_code,
-      };
-    });
-
-    // ─── 6. Response ─────────────────────────────────────────────────────
+    // ─── 7. Response ─────────────────────────────────────────────────────
     return res.status(200).json({
       title: 'Resource breakdown',
       totalRecords: resources.length,
@@ -895,6 +1067,7 @@ const getResourceBreakdown = async (req, res) => {
     });
   }
 };
+
 const getEmployeeCategoryTimesheetDetails = async (req, res) => {
   try {
     const employeeId = String(
@@ -915,8 +1088,8 @@ const getEmployeeCategoryTimesheetDetails = async (req, res) => {
     const employeeNameFilter = String(req.query.employee_name || '').trim();
     const projectNameFilter  = String(req.query.project_name || '').trim();
     const categoryNameFilter = String(req.query.projectcategory_name || '').trim();
-    const fromDateFilter     = String(req.query.from_date || '').trim(); // YYYY-MM-DD
-    const toDateFilter       = String(req.query.to_date || '').trim();   // YYYY-MM-DD
+    const fromDateFilter     = String(req.query.from_date || '').trim();
+    const toDateFilter       = String(req.query.to_date || '').trim();
 
     // ─── 1. Fetch HRMS employee (existence check only) ───────────────────
     const allEmployees = await fetchAllEmployeesFromHrms();
@@ -932,7 +1105,6 @@ const getEmployeeCategoryTimesheetDetails = async (req, res) => {
       });
     }
 
-    // Optional employee_name sanity filter (partial, case-insensitive)
     if (employeeNameFilter) {
       const actualName = String(hrmsEmployee.Employee_Name || '').toLowerCase();
       if (!actualName.includes(employeeNameFilter.toLowerCase())) {
@@ -969,16 +1141,47 @@ const getEmployeeCategoryTimesheetDetails = async (req, res) => {
       params.push(`%${categoryNameFilter}%`);
     }
     if (fromDateFilter) {
-      sql += ` AND to_date >= ?`;   // overlap: row's end >= filter start
+      sql += ` AND to_date >= ?`;
       params.push(fromDateFilter);
     }
     if (toDateFilter) {
-      sql += ` AND from_date <= ?`; // overlap: row's start <= filter end
+      sql += ` AND from_date <= ?`;
       params.push(toDateFilter);
     }
-    sql += ` ORDER BY project_code, from_date, to_date`;
+    // Newest sync last per duplicate key
+    sql += ` ORDER BY project_code, from_date, to_date, synced_at ASC, timesheet_id ASC`;
 
-    const rows = await query(sql, params);
+    const rawRows = await query(sql, params);
+
+    // ─── 2b. DEDUPE: keep latest sync per logical timesheet entry ────────
+    const dedupeKey = (r) =>
+      [
+        String(r.employee_id ?? '').trim(),
+        String(r.project_code ?? '').trim(),
+        String(r.projectcategory_code ?? '').trim(),
+        String(r.from_date ?? '').slice(0, 10),
+        String(r.to_date ?? '').slice(0, 10),
+      ].join('|');
+
+    const latestByKey = new Map();
+    for (const r of rawRows) {
+      const k = dedupeKey(r);
+      const prev = latestByKey.get(k);
+      if (!prev) {
+        latestByKey.set(k, r);
+        continue;
+      }
+      const prevSynced = prev.synced_at ? new Date(prev.synced_at).getTime() : 0;
+      const currSynced = r.synced_at ? new Date(r.synced_at).getTime() : 0;
+      if (currSynced > prevSynced) {
+        latestByKey.set(k, r);
+      } else if (currSynced === prevSynced) {
+        const prevId = Number(prev.timesheet_id) || 0;
+        const currId = Number(r.timesheet_id) || 0;
+        if (currId > prevId) latestByKey.set(k, r);
+      }
+    }
+    const rows = [...latestByKey.values()];
 
     const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -1077,7 +1280,6 @@ const getEmployeeCategoryTimesheetDetails = async (req, res) => {
           : null;
       }
 
-      // Per-project rollup
       const key = r.project_code || 'NA';
       if (!byProject.has(key)) {
         byProject.set(key, {
@@ -1194,7 +1396,6 @@ const getEmployeeCategoryTimesheetDetails = async (req, res) => {
     });
   }
 };
-
 
 module.exports = {
   syncHrmsTimesheets,
