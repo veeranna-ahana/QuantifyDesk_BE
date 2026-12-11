@@ -240,6 +240,7 @@ const getDashboardOverview = async (req, res, next) => {
         project_title: pmsProject?.project_title || pmsProject?.title || null,
         project_code: row.project_code,
         units: unitsByProjectInfoId.get(row.project_info_id) || 0,
+        task_count: safeTasks.length,
         completion_percentage: completionPercentage,
         risk: null,
         status: healthLabel,
