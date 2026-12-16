@@ -2,6 +2,8 @@ require("dotenv").config({
   path: require("path").join(__dirname, "..", ".env"),
 });
 const app = require("./app");
+const tracing = require("../monitoring/tracing/tracing");
+tracing.initialize();
 
 // ─── Start scheduled jobs ───
 const { startHrmsSyncJob } = require("../services/hrmsSyncJob");
