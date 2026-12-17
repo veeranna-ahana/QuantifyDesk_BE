@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { syncHrmsTimesheets, getHrmsTimesheets,  getCategoryTimesheetsGroupedByEmployee, getAllCategoriesTimesheetsReport,  getAppDevDesignationTimesheetsReport,
-   getProjectWiseSummary, getResourceBreakdown, getEmployeeCategoryTimesheetDetails
+   getProjectWiseSummary, getResourceBreakdown, getEmployeeCategoryTimesheetDetails, getMissingTimesheetWeeks
  } = require('../controller/projectTimesheet.controller');
  const { authMiddleware } = require('../middleware/auth.middleware');
 
@@ -39,6 +39,12 @@ router.get(
   '/resource-breakdown',
   authMiddleware,
   getResourceBreakdown
+);
+
+router.get(
+  '/timesheets-missing-weeks',
+  authMiddleware,
+  getMissingTimesheetWeeks
 );
 
 module.exports = router;
