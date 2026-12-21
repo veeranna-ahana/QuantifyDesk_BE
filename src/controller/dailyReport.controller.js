@@ -456,15 +456,17 @@ const getDailyReportOverview = async (req, res, next) => {
       );
     }
 
-    // ── Completed projects are excluded from Daily Report entirely ────────
-    // Per confirmed decision: Daily Report is for day-to-day task tracking, so a project whose
-    // current PMS version is COMPLETED has nothing left to report daily on and shouldn't clutter
-    // this screen (it's still visible everywhere else — Projects list, Dashboard, View). Filtered
-    // here, right after the version re-point above, so a completed project also never pays for
-    // the per-project getProjectDetails/task_info fan-out below.
+    // ── Completed and Inactive projects are excluded from Daily Report ────
+    // Nothing left to track day to day (still visible on Projects, Dashboard and View). Filtered
+    // after the version re-point above, so excluded projects never pay for the PMS fan-out below.
+    // Letters only, so "INACTIVE", "IN_ACTIVE", "In Active" and " INACTIVE " all match.
+    const EXCLUDED_PMS_STATUSES = ["COMPLETED", "INACTIVE"];
     const activeRows = localRows.filter((row) => {
       const pmsProject = pmsByProjectId.get(String(row.project_id));
-      return String(pmsProject?.status || "").toUpperCase() !== "COMPLETED";
+      const status = String(pmsProject?.status || "")
+        .toUpperCase()
+        .replace(/[^A-Z]/g, "");
+      return !EXCLUDED_PMS_STATUSES.includes(status);
     });
 
     if (activeRows.length === 0) {
@@ -645,6 +647,7 @@ const getDailyReportOverview = async (req, res, next) => {
           pmsProject?.status,
           pmsProject?.planned_end_date,
         ),
+        pmsStatus: pmsProject?.status || null, // PMS's raw project status
         lead: pmsProject?.project_coordinator || "—",
         teamMembersCount:
           teamCountByProjectInfoId.get(row.project_info_id) || 0,
