@@ -1483,15 +1483,21 @@ const getProjectView = async (req, res, next) => {
     // logged hours stay 0 — never guessed. Risk still has NO real source (PMS has no
     // project-level risk field, and we don't store one locally either) — left null, shown as `—`.
     let loggedHoursByEmpId = new Map();
+    let hrmsEmployeesByEmpId = new Map();
     if (project.sub_category) {
       try {
         const hrms = await fetchCategoryTimesheetsGroupedByEmployee(
           project.sub_category,
         );
         if (hrms?.success !== false) {
+          hrmsEmployeesByEmpId = new Map(
+            (hrms.data || [])
+              .filter((r) => r.employee_id != null)
+              .map((r) => [String(r.employee_id), r]),
+          );
           loggedHoursByEmpId = new Map(
-            (hrms.data || []).map((r) => [
-              String(r.employee_id),
+            [...hrmsEmployeesByEmpId].map(([employeeId, r]) => [
+              employeeId,
               Number(r.total_hours) || 0,
             ]),
           );
@@ -1678,6 +1684,38 @@ const getProjectView = async (req, res, next) => {
         done: stats.done,
         pending: stats.pending,
         units: stats.units,
+      });
+    }
+
+    // Include employees who have HRMS timesheets for this project's category even when they
+    // have no PMS tasks or effort-estimate row. Their task and allocation values remain zero.
+    for (const [employeeId, hrmsEmployee] of hrmsEmployeesByEmpId) {
+      const existingMember = [...teamMembersMap.values()].find(
+        (m) =>
+          normName(m.emp_id) === normName(employeeId) ||
+          (m.emp_id == null &&
+            hrmsEmployee.employee_name &&
+            normName(m.emp_name) === normName(hrmsEmployee.employee_name)),
+      );
+      if (existingMember) {
+        existingMember.emp_id ??= hrmsEmployee.employee_id;
+        existingMember.logged_hours =
+          loggedHoursByEmpId.get(employeeId) || 0;
+        continue;
+      }
+
+      teamMembersMap.set(employeeId, {
+        emp_id: hrmsEmployee.employee_id,
+        emp_name: hrmsEmployee.employee_name || null,
+        role: null,
+        roles: [],
+        roleStats: [],
+        alloc_hours: 0,
+        logged_hours: loggedHoursByEmpId.get(employeeId) || 0,
+        tasks: 0,
+        done: 0,
+        pending: 0,
+        units: 0,
       });
     }
 
