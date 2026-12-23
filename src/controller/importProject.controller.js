@@ -2,7 +2,6 @@ const { query, quantifyPool } = require("../config/db");
 const { getUatToken } = require("../../helpers/pmsTokenStore");
 const {
   pmsGet,
-  pmsPost,
   extractProjects,
   normalizePMSError,
 } = require("../../helpers/pmsHelper");
@@ -19,39 +18,20 @@ const {
   getEmployeeNameMapFromHRMS,
 } = require("./hrms.controller");
 const {
-  classifyProject,
-  healthBucketLabel,
+  classifyPmsProject,
+  pendingTaskHours,
+  hoursHealth,
+  memberTaskStatus,
 } = require("../../helpers/projectHealth");
 const {
   buildPmsLookupsByTitle,
   resolveCurrentPmsProject,
 } = require("../../helpers/pmsVersioning");
 
-// PMS statuses a project can be imported/synced from. Shared between syncPmsProject's gate and
-// getPmsProjectIdByTitle's "exists but not importable" message, so the two never drift apart.
+// PMS statuses a project can be imported/synced from
 const IMPORTABLE_PMS_STATUSES = ["APPROVED", "COMPLETED", "ON_HOLD"];
 
-// ============================================================================
-// Import Project — Step 1 (Project Info)
-//
-// New controller, kept separate from project.controller.js on purpose so the
-// existing /api/projects routes are left untouched. This is a plain
-// pass-through GET to the external PMS API — no DB involved.
-//
-// PMS calls go through helpers/pmsHelper.js's pmsGet, not a direct axios
-// call — that's the same shared helper dailyReport.controller.js uses, so
-// every PMS-calling controller in the app now goes through one place
-// instead of each reimplementing its own axios/PMS_CONFIG/headers. The
-// auth pattern itself is unchanged: still getUatToken(emp_id) from
-// pmsTokenStore.js, never the client's Authorization header — see
-// pmsHelper.js's own comments for why.
-// ============================================================================
-
-// Maps PMS's own task status values straight to our three buckets. Confirmed against a real
-// getProjectDetails response — PMS only ever sends exactly "COMPLETED", "STARTED", or
-// "YET_TO_START" for a task's `status` (never the word "progress" or "done" anywhere), so the
-// previous loose `.includes("progress")` check never matched "STARTED" and silently miscounted
-// every in-progress task as "Not Started". This now matches PMS's real values exactly.
+// Maps PMS's own task status values straight to our three buckets
 function normalizeTaskStatus(rawStatus) {
   const status = String(rawStatus || "").toUpperCase();
 
@@ -61,24 +41,11 @@ function normalizeTaskStatus(rawStatus) {
   if (status === "STARTED") {
     return "in_progress";
   }
-  // Covers "YET_TO_START" and anything else PMS might send that isn't one of the two above —
-  // never fabricated as completed/in-progress, just bucketed as not started.
+  // Covers "YET_TO_START" and anything else PMS might send that isn't one of the two above
   return "not_started";
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Computes the Task Info screen's summary strip (Milestones X/Y Completed,
-// Tasks N, Completed/In Progress/Not Started counts) and each milestone's
-// own completion percentage — entirely from the same milestoneDetails/
-// tasksDetails PMS already returned. Nothing here is persisted; status is
-// PMS-owned and can change on their side, so this is recomputed on every
-// pms-sync call, same as the rest of this endpoint's data.
-//
-// Confirmed against the real PMS getProjectDetails sample: a task links to
-// its milestone via `project_milestone_id` (matching the milestone's own
-// `milestone_id`), and a milestone's display name is `milestone_title`
-// (not `milestone_name`).
-// ─────────────────────────────────────────────────────────────────────────
+// Task Info summary counts and per-milestone completion %, computed from PMS milestones/tasks
 function computeTaskStats(milestoneDetails, tasksDetails) {
   const tasksByMilestoneId = new Map();
 
@@ -159,11 +126,7 @@ function computeTaskStats(milestoneDetails, tasksDetails) {
   };
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Converts an effort_estimate row's days into hours at HRS_PER_DAY, rounded to 2 decimals
-// (days can be fractional, e.g. 12.5). Used on create/update so the *_hours columns are
-// stored, not just derived at read time — see effort_estimate_hours.sql migration notes.
-// ─────────────────────────────────────────────────────────────────────────
+// Converts effort/buffer days to hours at HRS_PER_DAY, rounded to 2 decimals
 function computeEffortHours(effortDays, bufferDays) {
   const round2 = (n) => Math.round(n * 100) / 100;
   const effortHours = round2((Number(effortDays) || 0) * HRS_PER_DAY);
@@ -175,85 +138,7 @@ function computeEffortHours(effortDays, bufferDays) {
   };
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Mirrors role/task_type/unit into PMS, via PMS's own HTTP API — POST
-// /api/pms/updateMilestoneTask, one call per task: { task_id, role, task_type, unit }.
-//
-// This REPLACES the previous design, which wrote directly into PMS's own database
-// (ahana_pilot.milestone_tasks) over a raw SQL connection this app held credentials for. That
-// DB dependency is gone entirely now — db.js no longer has an ahana_pilot pool at all. This
-// goes through the exact same PMS call pattern every other PMS integration in this app uses:
-// pmsHelper.js's pmsPost, authenticated with the UAT token cached at login (same as pms-sync,
-// getProjectView, etc.) — never a direct DB connection to a system we don't own.
-//
-// Still best-effort, written right after the quantify commit succeeds (a separate system, so
-// it can't join the quantify transaction): a failure here does NOT fail the request (our own
-// DB already has the authoritative data), but every failure is collected and returned to the
-// caller as `pms_sync_warnings`, never silently swallowed — same "never hide a failure behind
-// an empty/default value" rule as the Daily Report fetchError flag.
-//
-// `uatToken` must be resolved by the caller (via getUatToken(req.user?.emp_id)) — if it's
-// missing (no cached PMS session), every task is reported as unsynced rather than attempting
-// calls that would just 401, but Create/Edit Project itself still succeeds regardless.
-// ─────────────────────────────────────────────────────────────────────────
-async function syncTasksToAhanaPilot(uatToken, tasks) {
-  const tasksToSync = tasks.filter((t) => t.pms_task_id);
-
-  if (!uatToken) {
-    return tasksToSync.map(
-      (t) =>
-        `PMS task_id ${t.pms_task_id}: no PMS session available — role/task_type/unit not synced to PMS.`,
-    );
-  }
-
-  // Run every task's PMS call concurrently rather than one-at-a-time. This used to be a
-  // sequential for-await loop; with a real HTTP round-trip per task (instead of the old raw
-  // SQL UPDATE) that meant total time grew with the task count, and on a project with many
-  // tasks it could push Create/Update Project's response past the frontend's 10s axios timeout
-  // even though the save itself had already succeeded. Promise.allSettled keeps the same
-  // best-effort/never-throws behaviour (one task's failure doesn't affect another's, and never
-  // fails the request) while bounding total time to roughly the slowest single call instead of
-  // the sum of all of them.
-  const results = await Promise.allSettled(
-    tasksToSync.map((task) => {
-      const { pms_task_id, role, task_type, unit } = task;
-      return pmsPost(uatToken, "/api/pms/updateMilestoneTask", {
-        task_id: pms_task_id,
-        role: role || null,
-        task_type: task_type || null,
-        unit: unit || null,
-      }).then(
-        () => null,
-        (err) => {
-          console.error(
-            `Error syncing task ${pms_task_id} to PMS (updateMilestoneTask):`,
-            err.message,
-          );
-          return `PMS task_id ${pms_task_id}: failed to sync to PMS (${err.message}).`;
-        },
-      );
-    }),
-  );
-
-  // Promise.allSettled never rejects, and every mapped promise above already resolves (not
-  // rejects) with either null (success) or a warning string — so each result here is always
-  // { status: "fulfilled", value: null | string }. No `.reason`/"rejected" branch is needed.
-  return results.map((r) => r.value).filter(Boolean);
-}
-
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/pms-project-titles
-//
-// Step 1's PMS ID text input is replaced by a searchable dropdown of PMS
-// project TITLES, not raw project IDs — because PMS creates a brand-new
-// project_id for every new VERSION of the same project (e.g. 1101 →
-// 1106 when a new version is approved), flipping the old id's status to
-// INACTIVE. A title survives across versions; a numeric id doesn't. This
-// returns every distinct project_title from PMS's getAllProjects, regardless
-// of that title's current version's status (unresolvable/non-APPROVED
-// titles are still shown here — the existing APPROVED-only gate in
-// syncPmsProject below is what actually blocks syncing one of those).
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/pms-project-titles — distinct PMS project titles for Step 1's dropdown
 const getPmsProjectTitles = async (req, res) => {
   try {
     const empId = req.user?.emp_id;
@@ -268,8 +153,7 @@ const getPmsProjectTitles = async (req, res) => {
     const raw = await pmsGet(uatToken, "/api/pms/getAllProjects");
     const projects = extractProjects(raw);
 
-    // Dedup by title — the same title legitimately appears once per PMS version
-    // (old + new project_id), and only the title itself is shown here.
+    // Dedup by title
     const titles = [
       ...new Set(projects.map((p) => p.project_title).filter(Boolean)),
     ].sort((a, b) => a.localeCompare(b));
@@ -282,14 +166,7 @@ const getPmsProjectTitles = async (req, res) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/pms-project-id-by-title?project_title=X
-//
-// Resolves a chosen title to PMS's CURRENT (latest-version) project_id, via
-// PMS's own /api/pms/getProjectIdByTitle. This is the id Step 1 then syncs
-// with (syncPmsProject below) and the one that ultimately gets stored in
-// project_info.project_id and used everywhere downstream.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/pms-project-id-by-title — resolves a title to PMS's current project_id
 const getPmsProjectIdByTitle = async (req, res) => {
   try {
     const { project_title } = req.query;
@@ -306,16 +183,7 @@ const getPmsProjectIdByTitle = async (req, res) => {
       });
     }
 
-    // PMS's own getProjectIdByTitle endpoint — confirmed against "ADM Training" (listed by
-    // getAllProjects with status INACTIVE, no other version) — doesn't resolve a title whose only
-    // existing version is INACTIVE; it actually throws an HTTP 404 for that case (not an empty 200
-    // body), which the outer catch below would otherwise turn into a blanket, misleading "Resource
-    // not found in PMS" (normalizePMSError's generic 404 message, via helpers/pmsHelper.js) — as
-    // if the title didn't exist in PMS at all. So this one call is wrapped in its own try/catch:
-    // on EITHER failure mode (a thrown 404, or a 200 with no real match), it falls through to the
-    // same getAllProjects + title-matching this app already uses elsewhere
-    // (helpers/pmsVersioning.js) to tell "title genuinely doesn't exist" apart from "title exists,
-    // just not in an importable status right now" and report the real one.
+    // PMS's own getProjectIdByTitle endpoint
     let match = null;
     try {
       const raw = await pmsGet(uatToken, "/api/pms/getProjectIdByTitle", {
@@ -341,8 +209,7 @@ const getPmsProjectIdByTitle = async (req, res) => {
         });
       }
 
-      // Found via getAllProjects, so the title genuinely exists in PMS — just not in a status
-      // this app can resolve "the current project_id" against for import purposes.
+      // Found via getAllProjects, so the title genuinely exists in PMS
       return res.status(409).json({
         message: `Project "${project_title}" is ${anyVersion.status || "Unknown"}.`,
         pms_status: anyVersion.status || null,
@@ -362,14 +229,7 @@ const getPmsProjectIdByTitle = async (req, res) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/pms-sync?projectId=X
-// Calls PMS getProjectDetails and returns projectDetails as-is (same
-// pass-through style as fetchPMSProjectDetails in project.controller.js),
-// plus milestoneDetails/tasksDetails so the frontend has them ready for
-// Step 2 without a second PMS round-trip, and a computed `stats` block for
-// the Task Info screen's summary strip + per-milestone percentages.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/pms-sync — PMS project details, milestones and tasks for the wizard
 const syncPmsProject = async (req, res, next) => {
   try {
     const { projectId } = req.query;
@@ -380,9 +240,7 @@ const syncPmsProject = async (req, res, next) => {
         .json({ message: "projectId (PMS project ID) is required" });
     }
 
-    // authMiddleware has already verified our own JWT and set req.user.
-    // Look up the UAT token cached at login for this user — PMS needs
-    // THIS token, not our JWT.
+    // authMiddleware has already verified our own JWT and set req.user
     const empId = req.user?.emp_id;
     const uatToken = getUatToken(empId);
     if (!uatToken) {
@@ -398,11 +256,7 @@ const syncPmsProject = async (req, res, next) => {
 
     const { projectDetails, milestoneDetails, tasksDetails } = data || {};
 
-    // PMS doesn't always 404 for a bad/non-existent project ID — for some
-    // invalid IDs it responds 200 with an empty/near-empty object instead
-    // of throwing. Treat "no real project data came back" the same as a
-    // 404, whichever shape PMS used, so the frontend gets one consistent,
-    // clear error either way.
+    // PMS doesn't always 404 for a bad/non-existent project ID
     const hasProjectData =
       projectDetails &&
       typeof projectDetails === "object" &&
@@ -415,11 +269,7 @@ const syncPmsProject = async (req, res, next) => {
       });
     }
 
-    // Only a project in one of IMPORTABLE_PMS_STATUSES (module-level, above) can be imported —
-    // anything else (INACTIVE, WAITING_FOR_APPROVAL, REJECTED, etc.) is rejected here, before any
-    // of its data is sent back, so the frontend never has PMS data to populate Steps 1-4 with in
-    // the first place (the popup + "no data populated" requirement is enforced by simply not
-    // returning it).
+    // Only a project in one of IMPORTABLE_PMS_STATUSES (module-level, above) can be imported
     const pmsStatus = String(projectDetails.status || "").toUpperCase();
     if (!IMPORTABLE_PMS_STATUSES.includes(pmsStatus)) {
       return res.status(409).json({
@@ -452,9 +302,7 @@ const syncPmsProject = async (req, res, next) => {
           message: `No project found in PMS for project ID "${req.query.projectId}". Please check the ID and try again.`,
         });
       }
-      // Any other PMS-side status (400/422/etc for a malformed ID, 500 on
-      // their end) — surface PMS's own message when it sent one, instead
-      // of always falling through to a generic 500.
+      // Any other PMS error status is passed through
       return res.status(err.response.status).json({
         message:
           err.response.data?.message ||
@@ -482,15 +330,7 @@ const syncPmsProject = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/roles
-// Step 3 (Effort Estimate) groups members under role headers — BA, UI,
-// TL, FE Dev, BE Dev, Tester. Those headers come from role_task_catalog
-// (an existing reference table, not something new), not PMS.
-// Returns the distinct role list only — not the task_name/unit_type rows,
-// those belong to a later "task catalog for this role" lookup if/when
-// Step 3 needs the per-role task breakdown too.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/roles — distinct roles from role_task_catalog for Effort Estimate
 const getRoles = async (req, res, next) => {
   try {
     const rows = await query(
@@ -505,14 +345,7 @@ const getRoles = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/task-catalog?role=BA
-// Task Info's Edit Task Details drawer (and Bulk Update) needs the Task
-// Type dropdown to depend on the selected Role — e.g. role=BA returns
-// ["BA-BRD", "BA-TDD", "BA-Requirements Sign Off", ...], role=UI returns
-// ["UI design/ Figma", "UI Review", "UI Signoff"], all straight from
-// role_task_catalog.task_name for that role, in the table's own row order.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/task-catalog?role=BA — task names for a role from role_task_catalog
 const getTaskCatalogByRole = async (req, res, next) => {
   try {
     const { role } = req.query;
@@ -537,15 +370,7 @@ const getTaskCatalogByRole = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/employees
-// Effort Estimate (Step 3)'s "+ Add Member" picker — active employees from
-// HRMS (the same source the Timesheet Data tab uses — see hrms.controller.js), not the master
-// DB's emp table — per request, this list must reflect HRMS's active-employee roster rather than
-// master.emp. Only emp_id + emp_name are returned; effort_estimate stores emp_id only and this
-// name is re-joined live at read time (getProjectView), same principle as PMS-owned data never
-// being persisted here.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/employees — active employees for Effort Estimate's "+ Add Member"
 const getActiveEmployees = async (req, res, next) => {
   try {
     const employees = await getActiveEmployeesFromHRMS();
@@ -555,17 +380,7 @@ const getActiveEmployees = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/me
-// Resolves the logged-in user's display name from their own JWT's emp_id —
-// this is the SAME lookup Create Project uses server-side to stamp
-// document_checklist.uploaded_by, so the frontend's optimistic "Uploaded by
-// <you>" preview (shown before Create Project is even submitted) is
-// guaranteed to match what actually gets persisted, instead of depending on
-// whatever happens to be sitting in the frontend's Redux/cookie auth state
-// (which varies by which login path was used and isn't always kept in sync
-// with a fresh emp_name).
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/me — logged-in user's display name
 const getCurrentUser = async (req, res, next) => {
   try {
     const empId = req.user?.emp_id;
@@ -583,13 +398,7 @@ const getCurrentUser = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/project-types
-// Project Info (Step 1) needs a Project Type dropdown, but the 3 allowed
-// values are maintained here in the backend — a plain const list in
-// src/constants/projectTypes.js, not a DB table — rather than hardcoded on
-// the frontend, so they can be changed without a frontend deploy.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/project-types — Project Type dropdown options
 const getProjectTypes = (req, res) => {
   return res.status(200).json({
     projectTypes: PROJECT_TYPES,
@@ -597,10 +406,7 @@ const getProjectTypes = (req, res) => {
   });
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/tech-stacks
-// Step 1 / Project Info's multi-select "Tech Stack" dropdown, from tech_stack_master.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/tech-stacks — Tech Stack multi-select options
 const getTechStacks = async (req, res, next) => {
   try {
     const techStacks = await query(
@@ -616,8 +422,6 @@ const getTechStacks = async (req, res, next) => {
 };
 
 // Turns the ids sent by the frontend into the comma-separated string stored in
-// project_info.tech_stack_ids. Only ids that exist (and are active) in tech_stack_master are kept,
-// so a stale/forged id can never be stored. Returns null when nothing is selected.
 async function normalizeTechStackIds(techStackIds) {
   const ids = [
     ...new Set(
@@ -628,8 +432,7 @@ async function normalizeTechStackIds(techStackIds) {
   ];
   if (ids.length === 0) return null;
 
-  // One placeholder per id: `query` uses prepared statements (execute), which don't expand an
-  // array bound to a single `IN (?)`.
+  // One placeholder per id, since prepared statements don't expand arrays
   const valid = await query(
     `SELECT tech_stack_id FROM tech_stack_master
       WHERE is_active = 1 AND tech_stack_id IN (${ids.map(() => "?").join(",")})`,
@@ -640,15 +443,7 @@ async function normalizeTechStackIds(techStackIds) {
   return out.length ? out.join(",") : null;
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/documents
-// Step 4 (Document Checklist) shows the fixed set of 16 document types
-// (BRD or CR, Proposal Document, ... GIT Repository Link) from
-// document_master — the master/reference list, not project-specific.
-// Each row here just becomes an unset ("—") checklist entry on the frontend
-// until the user adds a SharePoint link for it (that link is what gets
-// persisted per-project, into document_checklist, on Create Project).
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/documents — the fixed document_master list for the checklist
 const getDocumentMaster = async (req, res, next) => {
   try {
     const documents = await query(
@@ -661,26 +456,7 @@ const getDocumentMaster = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// POST /api/import-project
-// Final step of the wizard — persists everything gathered across Steps
-// 1-4 in one call. Only fields we actually own get written:
-//   - project_info: our local annotations against the PMS project (the
-//     PMS project itself is never re-fetched/stored here — Step 1 already
-//     showed it, this just records the PMS project_id + our own fields)
-//   - task_info: per-task role/task_type/unit/emp_id overlay rows against
-//     PMS task IDs — role/task_type/unit/emp_id are all optional here,
-//     since a task can be created without Edit Task Details filled in
-//     (that's a later upsert-style "Edit Task Details" endpoint)
-//   - effort_estimate: role/effort rows for Step 3
-//   - document_checklist: only rows where a sharepoint_url was actually
-//     provided — an unfilled document just stays unset ("—") and gets no
-//     row until the user adds a link (via this API on create, or the
-//     future edit/upsert endpoint)
-//
-// Wrapped in a single DB transaction: if anything fails, nothing is
-// persisted — we don't want a project_info row with no matching tasks.
-// ─────────────────────────────────────────────────────────────────────────
+// POST /api/import-project — saves the wizard (project_info, task_info, effort, documents) in one transaction
 const createProjectInfo = async (req, res, next) => {
   const {
     pms_project_id,
@@ -713,9 +489,7 @@ const createProjectInfo = async (req, res, next) => {
     connection = await quantifyPool.getConnection();
     await connection.beginTransaction();
 
-    // ── project_info ────────────────────────────────────────────────────
-    // description is a PMS field, non-editable here — not stored, always
-    // read live from PMS's projectDetails at read-time instead.
+    // project_info (description is PMS-owned, never stored)
     const [projectResult] = await connection.execute(
       `INSERT INTO project_info
          (project_id, project_title, project_type, nbd_id, o2d_id, project_code, sub_category,
@@ -737,37 +511,22 @@ const createProjectInfo = async (req, res, next) => {
 
     const projectInfoId = projectResult.insertId;
 
-    // ── task_info ────────────────────────────────────────────────────────
-    // Only role/task_type/unit (+emp_id) are ours to store — risk_category,
-    // remark and allocation all come from PMS and are read-only here, never
-    // persisted, same as task title/dates/status.
+    // task_info: Task Info is read-only, only task id, uuid and owner are kept
     for (const task of tasks) {
-      const { pms_task_id, task_uuid, emp_id, role, task_type, unit } = task;
+      const { pms_task_id, task_uuid, emp_id } = task;
 
       if (!pms_task_id) {
-        continue; // task_id is the only thing we can't do without
+        continue;
       }
 
       await connection.execute(
-        `INSERT INTO task_info
-           (project_info_id, task_id, task_uuid, emp_id, role, task_type, unit)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          projectInfoId,
-          pms_task_id,
-          task_uuid || null,
-          emp_id || null,
-          role || null,
-          task_type || null,
-          unit || null,
-        ],
+        `INSERT INTO task_info (project_info_id, task_id, task_uuid, emp_id)
+         VALUES (?, ?, ?, ?)`,
+        [projectInfoId, pms_task_id, task_uuid || null, emp_id || null],
       );
     }
 
-    // ── effort_estimate ─────────────────────────────────────────────────
-    // effort_hours/buffer_hours/total_hours are computed from effort_days/buffer_days *
-    // HRS_PER_DAY and stored alongside them (see computeEffortHours below) — not just derived
-    // at read time — so a historical estimate's hours stay correct even if HRS_PER_DAY changes.
+    // effort_estimate: hours are stored alongside days
     for (const estimate of effort_estimates) {
       const { emp_id, role, effort_days, buffer_days } = estimate;
 
@@ -797,14 +556,7 @@ const createProjectInfo = async (req, res, next) => {
       );
     }
 
-    // ── document_checklist ──────────────────────────────────────────────
-    // A document is either one of the 16 fixed document_master rows (document_id set, name
-    // never duplicated here — joined from document_master at read time) OR a custom one added
-    // via "Add Document" on the frontend (document_id null, name stored directly in
-    // custom_document_name since there's no master row to join to) — either is a valid row
-    // here, so this only requires a link + ONE of the two identifiers, not document_id
-    // specifically (that was the bug: a custom document has no document_id at all, so it was
-    // being silently skipped here every time).
+    // document_checklist: a master document (document_id) or a custom one (name only)
     for (const doc of documents) {
       const { document_id, document_name, sharepoint_url } = doc;
 
@@ -828,18 +580,10 @@ const createProjectInfo = async (req, res, next) => {
 
     await connection.commit();
 
-    // Mirror role/task_type/unit into PMS, via PMS's own API — best-effort, after our own
-    // commit has already succeeded (see syncTasksToAhanaPilot's comment for why this can't be
-    // part of the same transaction). Resolve the UAT token the same way every other PMS call
-    // in this controller does.
-    const uatToken = getUatToken(req.user?.emp_id);
-    const pmsSyncWarnings = await syncTasksToAhanaPilot(uatToken, tasks);
-
     return res.status(201).json({
       message: "Project imported successfully",
       project_info_id: projectInfoId,
       pms_project_id,
-      ...(pmsSyncWarnings.length ? { pms_sync_warnings: pmsSyncWarnings } : {}),
     });
   } catch (err) {
     if (connection) {
@@ -877,39 +621,9 @@ const createProjectInfo = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// PMS mints a brand-new project_id for every new VERSION of the same project
-// and flips the OLD id's status to INACTIVE (see getPmsProjectTitles above) —
-// project_title is the only thing that stays stable across versions. Our own
-// project_info.project_id is a plain stored snapshot, not re-resolved on its
-// own, so after a new version is approved in PMS, our row keeps pointing at
-// the now-INACTIVE old id forever and every PMS-sourced field (status, dates,
-// tasks, ...) silently goes stale — it does NOT error, it just shows the old
-// version's data.
-//
-// Fix: buildPmsLookupsByTitle/resolveCurrentPmsProject (imported above, from
-// ../../helpers/pmsVersioning — shared with quantifyDashboard.controller.js's
-// getDashboardOverview so the Dashboard self-corrects too) build a
-// title → "current version" lookup from this request's already-fetched PMS
-// project list, and for any local row whose stored project_id is missing or
-// INACTIVE in that list, re-point project_info.project_id at the new one.
-// project_info_id (our own key — what task_info/effort_estimate/
-// document_checklist/dashboard all actually join on) never changes, so none
-// of that history is lost; only the PMS-id snapshot column is corrected in
-// place.
-// ─────────────────────────────────────────────────────────────────────────
+// Re-points a stored project_id to PMS's current version (PMS mints a new id per version)
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project
-// Powers the Projects table/listing screen for imported projects. Our DB
-// only ever stores project_id (the PMS ID) + fields we own — never the
-// project name, customer, status or dates, since those belong to PMS and
-// can change on their side independent of us. So this reads our own
-// project_info rows first (that's what decides which PMS projects have
-// been imported), then does ONE PMS getAllProjects call and merges each
-// row's live PMS fields in by project_id, rather than calling
-// getProjectDetails per-project.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project — Projects list: our project_info rows merged with live PMS fields
 const getImportedProjects = async (req, res, next) => {
   try {
     const localRows = await query(
@@ -923,8 +637,7 @@ const getImportedProjects = async (req, res, next) => {
       return res.status(200).json({ projects: [] });
     }
 
-    // authMiddleware has already verified our own JWT and set req.user.
-    // PMS needs the original UAT token cached at login, same as pms-sync.
+    // authMiddleware has already verified our own JWT and set req.user
     const empId = req.user?.emp_id;
     const uatToken = getUatToken(empId);
     if (!uatToken) {
@@ -940,8 +653,7 @@ const getImportedProjects = async (req, res, next) => {
       pmsProjects = extractProjects(data);
     } catch (pmsErr) {
       console.error("Error fetching PMS projects for listing:", pmsErr.message);
-      // Fall through with pmsProjects = [] — we still show local rows below,
-      // just without the PMS-owned fields, instead of failing the whole list.
+      // Fall through with pmsProjects = []
     }
 
     const pmsByProjectId = new Map(
@@ -951,33 +663,32 @@ const getImportedProjects = async (req, res, next) => {
 
     const projects = await Promise.all(
       localRows.map(async (row) => {
-        // Detects + applies a new-version project_id re-point before merging this row's live
-        // fields, so a project whose version changed in PMS shows the NEW version here, not the
-        // stale old one (see resolveCurrentPmsProject above).
+        // Re-point to the current PMS version before merging live fields
         const pmsProject = pmsProjects.length
           ? await resolveCurrentPmsProject(row, pmsByProjectId, pmsByTitle)
           : pmsByProjectId.get(String(row.project_id));
+        const classification = classifyPmsProject(pmsProject);
 
         return {
           project_info_id: row.project_info_id,
           project_id: row.project_id,
-          // ── PMS-owned (live, falls back to the title stored at import time if the live PMS
-          // call failed above, or this row's project_id has since gone INACTIVE) ─────────────
+          // PMS-owned fields (title falls back to the one stored at import)
           project_title:
             pmsProject?.project_title ||
             pmsProject?.title ||
             row.project_title ||
             null,
           customer_name: pmsProject?.customer_name || null,
-          status: pmsProject?.status || null,
+          // Our computed status replaces PMS's raw status; pms_status kept for reference
+          status: classification?.status || null,
+          sub_status: classification?.subStatus || null,
+          pms_status: pmsProject?.status || null,
           planned_start_date: pmsProject?.planned_start_date || null,
           planned_end_date: pmsProject?.planned_end_date || null,
           actual_start_date: pmsProject?.actual_start_date || null,
           actual_end_date: pmsProject?.actual_end_date || null,
           description: pmsProject?.description || null,
-          // Confirmed against a real getAllProjects response: project_coordinator is present
-          // on list items too (not just getProjectDetails), and maps to the Projects table's
-          // "Owner" column.
+          // project_coordinator maps to the Owner column
           project_coordinator: pmsProject?.project_coordinator || null,
           // ── Locally owned ─────────────────────────────────────────────
           project_type: row.project_type,
@@ -996,34 +707,7 @@ const getImportedProjects = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/:projectInfoId
-// Powers the "View" screen (Action → View icon on the Projects table) —
-// still keyed by OUR project_info_id (that's what identifies "which
-// imported project"), but each tab now merges in whatever it actually
-// needs, from wherever that data actually lives:
-//
-//   - Project Info tab: PMS's projectDetails (project name, customer,
-//     presale ID, start/end date, project status, description — all live,
-//     PMS-owned, non-editable) merged with our own project_info row
-//     (project type, NBD ID, O2D ID, project code, sub category —
-//     locally owned)
-//   - Task Info tab: PMS's milestoneDetails + tasksDetails (title, owner,
-//     planned/actual dates, dependency, status, risk_category, remark,
-//     allocation — ALL live/PMS-owned) grouped by milestone, each task
-//     overlaid with our task_info row (role, task_type, unit — the only
-//     three fields we actually store and let the user edit). Per-milestone
-//     + overall stats (completed/in-progress/not-started, percentages)
-//     computed the same way as pms-sync's `stats` block. role_task_catalog
-//     itself isn't embedded here — that reference data powers the
-//     Role/Task Type dropdowns when editing a row, and the frontend
-//     already has it via GET /import-project/roles
-//   - Effort Estimate tab: plain read of our effort_estimate rows
-//   - Document Checklist tab: all 16 document_master rows LEFT JOINed
-//     with our document_checklist rows
-//
-// Timesheet Data tab is still left out, per earlier instruction.
-// ─────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/:projectInfoId — project view: info, tasks, effort, documents and overview
 const getProjectView = async (req, res, next) => {
   try {
     const { projectInfoId } = req.params;
@@ -1042,13 +726,7 @@ const getProjectView = async (req, res, next) => {
 
     const project = projectRows[0];
 
-    // Loaded BEFORE the PMS calls below on purpose (see the backfill-before-switch comment
-    // further down) — task_uuid is PMS's stable per-task identifier across versions (unlike
-    // task_id, which PMS mints fresh for every task whenever a project version changes —
-    // confirmed against real PMS responses: same task, same task_uuid, different task_id after a
-    // version bump). Having these rows in hand before we touch PMS lets us backfill task_uuid
-    // from the OLD version's tasksDetails — the one and only moment that data is still
-    // reachable — before project_id gets re-pointed at the new version below.
+    // Loaded before the PMS calls so task_uuid backfill can run first
     const taskInfoRows = await query(
       `SELECT task_id, task_uuid, emp_id, role, task_type, unit
          FROM task_info
@@ -1056,13 +734,7 @@ const getProjectView = async (req, res, next) => {
       [projectInfoId],
     );
 
-    // Opportunistic, non-fatal housekeeping against whatever tasksDetails snapshot we currently
-    // have — matches each live PMS task to a task_info row by its CURRENT task_id and fills in
-    // task_uuid if that row doesn't have one yet. Called twice below: once against the OLD
-    // version's tasksDetails (if the stored project_id turns out to be stale) — because that's
-    // the only remaining way to recover task_uuid for rows whose task_id belongs to a version PMS
-    // is about to make unreachable — and again against whatever tasksDetails we end up rendering
-    // with, so a project that was never stale still gets its legacy rows backfilled over time.
+    // Non-fatal task_info housekeeping against the current tasksDetails snapshot
     function backfillTaskUuidsFrom(tasksSnapshot) {
       const updates = [];
       for (const t of tasksSnapshot || []) {
@@ -1077,9 +749,7 @@ const getProjectView = async (req, res, next) => {
       return updates;
     }
 
-    // One PMS call serves the Project Info tab AND the Task Info tab —
-    // getProjectDetails already returns projectDetails, milestoneDetails
-    // and tasksDetails together, same as pms-sync.
+    // One PMS call serves the Project Info tab AND the Task Info tab
     const empId = req.user?.emp_id;
     const uatToken = getUatToken(empId);
 
@@ -1098,23 +768,12 @@ const getProjectView = async (req, res, next) => {
         milestoneDetails = data?.milestoneDetails || [];
         tasksDetails = data?.tasksDetails || [];
 
-        // Stored project_id came up empty or INACTIVE — PMS has likely minted a new version
-        // (new project_id, flipping the old one INACTIVE) since we imported/last viewed this
-        // project. One extra PMS call (getAllProjects), ONLY on this path, resolves the current
-        // project_id by matching project_title, re-points project_info in place (same helper
-        // getImportedProjects uses), and re-fetches getProjectDetails with the corrected id —
-        // so Task Info/Effort Estimate/Document Checklist (all keyed on project_info_id, not
-        // project_id) immediately see the new version's live data too.
+        // Stored project_id came up empty or INACTIVE
         const isStale =
           !projectDetails ||
           String(projectDetails.status || "").toUpperCase() === "INACTIVE";
         if (isStale && project.project_title) {
-          // CRITICAL ordering: backfill task_uuid from the OLD snapshot (`tasksDetails` as fetched
-          // above, by the now-stale project_id) BEFORE it gets overwritten below. PMS still serves
-          // a full tasksDetails payload (task_uuid included) for an INACTIVE project id — this is
-          // the only chance to capture it for rows whose task_id belongs to this now-dead version.
-          // Skipping this step is exactly what would orphan Role/Task Type/Unit entered against a
-          // project that had already changed version before this fix was deployed.
+          // Backfill task_uuid from the old snapshot before switching to the new version
           uuidBackfills.push(...backfillTaskUuidsFrom(tasksDetails));
 
           const allProjectsData = await pmsGet(
@@ -1159,20 +818,17 @@ const getProjectView = async (req, res, next) => {
           "Error fetching PMS project details for view:",
           pmsErr.message,
         );
-        // Fall through with nulls/empty arrays — the PMS-owned parts of
-        // each tab render blank/null rather than failing the whole view.
+        // Fall through with nulls/empty arrays
       }
     }
 
     // ── Project Info tab ─────────────────────────────────────────────────
+    const projectStatus = classifyPmsProject(projectDetails);
     const projectInfoTab = {
       project_info_id: project.project_info_id,
       // ── PMS-owned (live, never persisted by us) ──────────────────────
       pms_id: project.project_id,
-      // Prefers the LIVE PMS title, falling back to the title we stored at import time when the
-      // live getProjectDetails call fails or the stored project_id has since gone INACTIVE
-      // (a new PMS version minting a new project_id) — never fabricated, just the best real
-      // value we have between the two sources.
+      // Live PMS title, falling back to the title stored at import
       project_name:
         projectDetails?.project_title ||
         projectDetails?.title ||
@@ -1183,42 +839,14 @@ const getProjectView = async (req, res, next) => {
         projectDetails?.presales_id || projectDetails?.presale_id || null,
       start_date: projectDetails?.planned_start_date || null,
       end_date: projectDetails?.planned_end_date || null,
-      // Explicit planned vs actual — `start_date`/`end_date` above are kept as-is (Project
-      // Info tab's single Start/End Date fields already read those, and have always meant
-      // "planned"), but Project Overview's two date cards need both, clearly distinguished,
-      // instead of only ever showing the planned pair under a plain "Start Date"/"End Date"
-      // label. Same PMS project object, just the actual_* fields alongside the planned ones —
-      // null (not guessed) if PMS hasn't recorded an actual date yet (e.g. project not started).
+      // Explicit planned vs actual
       planned_start_date: projectDetails?.planned_start_date || null,
       planned_end_date: projectDetails?.planned_end_date || null,
       actual_start_date: projectDetails?.actual_start_date || null,
       actual_end_date: projectDetails?.actual_end_date || null,
-      // Our application's own computed status (On Track / In Progress / At Risk / Delayed /
-      // On Hold / Completed) — the SAME classification the Dashboard's Project Delivery
-      // Performance table uses (helpers/projectHealth.js), not PMS's raw status text.
-      //
-      // Before this fix, Project Overview showed PMS's raw `projectDetails.status` (e.g.
-      // "ON_HOLD") while the Dashboard showed our own computed bucket — and that bucket's own
-      // label function had a bug where On Hold never got checked, so it fell through to "In
-      // Progress"/"On Track" there too. Per team lead's decision: both navigation paths (Projects
-      // main page → View, and Dashboard → Project Delivery Performance → View) must show the
-      // same status, computed the same way, here. pms_status below keeps PMS's raw text
-      // available for anything that still needs it, but is not what's shown as "Status".
-      //
-      // Only computed when the PMS call above actually succeeded (projectDetails is non-null) —
-      // classifying off a status we never got would fabricate a bucket (e.g. an empty rawStatus
-      // with no tasks/dates falls back to "On Track" inside classifyProject), which is exactly
-      // the kind of guessed value this app never shows as if it were real.
-      project_status: projectDetails
-        ? healthBucketLabel(
-            classifyProject({
-              rawStatus: projectDetails.status || null,
-              plannedStartDate: projectDetails.planned_start_date || null,
-              plannedEndDate: projectDetails.planned_end_date || null,
-              tasks: tasksDetails,
-            }),
-          )
-        : null,
+      // Same computed status as the Dashboard and Projects list (helpers/projectHealth.js)
+      project_status: projectStatus?.status || null,
+      project_sub_status: projectStatus?.subStatus || null,
       pms_status: projectDetails?.status || null,
       description: projectDetails?.description || null,
       project_coordinator: projectDetails?.project_coordinator || null,
@@ -1230,16 +858,11 @@ const getProjectView = async (req, res, next) => {
       sub_category: project.sub_category,
       tech_lead_emp_id: project.tech_lead_emp_id || null,
       project_manager_emp_id: project.project_manager_emp_id || null,
-      // tech_lead_name / project_manager_name / tech_stacks are filled in below, once the HRMS
-      // name map and the project's tech stack rows have been read.
+      // tech_lead_name / project_manager_name / tech_stacks are filled in below
       created_at: project.created_at,
     };
 
-    // ── Task Info tab ────────────────────────────────────────────────────
-    // taskInfoRows was already loaded above (before the PMS calls), so it reflects the state AFTER
-    // the pre-switch backfill ran (if the project turned out to be stale) — rows matched by their
-    // old task_id already have task_uuid filled in now, even though that task_id belongs to a
-    // version PMS has since replaced.
+    // Task Info tab
     const taskInfoByTaskId = new Map(
       taskInfoRows.map((row) => [String(row.task_id), row]),
     );
@@ -1249,17 +872,7 @@ const getProjectView = async (req, res, next) => {
         .map((row) => [row.task_uuid, row]),
     );
 
-    // Two kinds of task_info housekeeping against the FINAL tasksDetails (the new version's, if a
-    // switch happened above; otherwise whatever was fetched the one time), both opportunistic and
-    // non-fatal (a failure here never breaks the Task Info tab — it just means the remap/backfill
-    // is retried next load):
-    //  - remap: a task_info row matched by task_uuid but NOT by task_id — its stored task_id is
-    //    stale (last version's id), so we point it at the task's current task_id. This is what
-    //    actually recovers Role/Task Type/Unit after a version bump — relies on task_uuid having
-    //    been captured either here, on a prior load, or (for a project that just went stale this
-    //    load) by the pre-switch backfill above.
-    //  - backfill: a task_info row matched by task_id but has no stored task_uuid yet — record it
-    //    now, while we have the live PMS task in hand, so a FUTURE version bump can find it.
+    // task_info housekeeping against the final tasksDetails: uuid backfills and task_id remaps
     const taskRemaps = []; // { oldTaskId, newTaskId }
     uuidBackfills.push(...backfillTaskUuidsFrom(tasksDetails));
     for (const t of tasksDetails) {
@@ -1272,19 +885,14 @@ const getProjectView = async (req, res, next) => {
         if (oldTaskId !== taskId) {
           taskRemaps.push({ oldTaskId, newTaskId: taskId });
           row.task_id = taskId; // keep the in-memory row in sync
-          // Keep the in-memory lookups in sync so the task-mapping loop below (which reads
-          // taskInfoByTaskId by the NEW task_id) finds this row's Role/Task Type/Unit.
+          // Keep in-memory lookups in sync with the remap
           taskInfoByTaskId.set(taskId, row);
         }
       }
     }
     if (taskRemaps.length || uuidBackfills.length) {
       try {
-        // Backfills MUST be written before remaps: a pre-switch backfill targets a row by its
-        // OLD task_id (`WHERE task_id = ?`), and a remap below changes that very column's value —
-        // writing the backfill first means it lands on the row while it's still addressable by
-        // that old task_id; writing it after would silently match 0 rows (the UPDATE is a no-op,
-        // not an error) and leave task_uuid NULL until the next load re-discovers it.
+        // Backfills must be written before remaps
         for (const { taskId, uuid } of uuidBackfills) {
           await query(
             `UPDATE task_info SET task_uuid = ? WHERE project_info_id = ? AND task_id = ? AND task_uuid IS NULL`,
@@ -1305,18 +913,11 @@ const getProjectView = async (req, res, next) => {
           `Failed to remap/backfill task_info for project_info_id=${projectInfoId}:`,
           remapErr.message,
         );
-        // Non-fatal — the in-memory taskInfoByTaskId map above is already corrected for this
-        // request's response either way, so the tab still shows the right values this time.
+        // Non-fatal
       }
     }
 
-    // Confirmed against the real PMS sample: a task links to its milestone
-    // via `project_milestone_id` (matching the milestone's `milestone_id`),
-    // the milestone's display name is `milestone_title`, and the assignee
-    // is `emp_name` (falling back to `emp_id`) — PMS has no `owner` field.
-    // risk_category/remark/allocation are also PMS-owned and live, read-only — not in the
-    // sample payload we've seen, so the keys below (`risk_category`, `remark`, `allocation`)
-    // are a best guess pending confirmation of the exact field names PMS actually uses.
+    // Tasks link to milestones via project_milestone_id
     const tasksByMilestoneId = new Map();
     for (const task of tasksDetails) {
       const milestoneId = String(task.project_milestone_id ?? "");
@@ -1326,14 +927,7 @@ const getProjectView = async (req, res, next) => {
       tasksByMilestoneId.get(milestoneId).push(task);
     }
 
-    // "Last Completed" — same rule as Daily Reports' classifyProjectTasks (dailyReport.controller.js):
-    // among a project's COMPLETED tasks, the most recently completed task PER EMPLOYEE (by
-    // actual_end_date, ties broken by the higher task_id) is that employee's "last completed"
-    // task. Computed project-wide (across every milestone) before the per-milestone task mapping
-    // below, then applied to each task as `is_last_completed` so Task Info's table can flag it
-    // exactly like Daily Report's task table does. Grouped by PMS's own raw assignee (t.emp_id
-    // from tasksDetails), not task_info's locally-owned role overlay, since "last completed"
-    // is about who actually did the work, not who a role tag was later assigned to.
+    // "Last Completed": each employee's most recently completed task
     const completedByRecency = tasksDetails
       .filter((t) => t.status === "COMPLETED")
       .sort((a, b) => {
@@ -1361,8 +955,7 @@ const getProjectView = async (req, res, next) => {
 
         return {
           task_id: taskId,
-          // PMS's stable per-task id, surfaced so the frontend can send it back on save and
-          // keep matching this task's task_info row across future version bumps.
+          // PMS's stable per-task id, sent back on save
           task_uuid: t.task_uuid || null,
           // ── PMS-owned (live, never persisted by us) ──────────────────
           task_title: t.task_title || null,
@@ -1423,15 +1016,10 @@ const getProjectView = async (req, res, next) => {
       milestones,
     };
 
-    // ── Effort Estimate tab ─────────────────────────────────────────────
-    // emp_name is never stored on effort_estimate — resolved live by emp_id from HRMS (not
-    // master.emp — per request, employee details here must come from HRMS only), same principle
-    // as PMS-owned data. The project-wide total (overall_total_hours) is just SUM(total_hours)
-    // computed here, not a separately stored/maintained value.
+    // Effort Estimate tab (emp_name resolved from HRMS, never stored)
     const empNameMap = await getEmployeeNameMapFromHRMS();
 
-    // Project Info tab: Tech Lead / Project Manager names (live from HRMS, only the emp_id is
-    // stored) and the project's Tech Stack selections (from tech_stack_master).
+    // Project Info tab: Tech Lead / Project Manager names from HRMS, and tech stack names
     projectInfoTab.tech_lead_name = projectInfoTab.tech_lead_emp_id
       ? empNameMap.get(String(projectInfoTab.tech_lead_emp_id)) || null
       : null;
@@ -1474,14 +1062,7 @@ const getProjectView = async (req, res, next) => {
       ),
     };
 
-    // ── Project Overview tab ────────────────────────────────────────────
-    // Built mostly from data already assembled above (milestones' tasks + effortRows), plus one
-    // extra call for real Logged Hours — HRMS timesheets matched by project_info.sub_category
-    // (== HRMS's projectcategory_code, the same link the Timesheet Data tab uses), grouped by
-    // employee via fetchCategoryTimesheetsGroupedByEmployee. Matched back to effort_estimate rows
-    // by emp_id === HRMS's employee_id. If sub_category isn't set, or HRMS has no rows for it,
-    // logged hours stay 0 — never guessed. Risk still has NO real source (PMS has no
-    // project-level risk field, and we don't store one locally either) — left null, shown as `—`.
+    // Project Overview tab
     let loggedHoursByEmpId = new Map();
     let hrmsEmployeesByEmpId = new Map();
     if (project.sub_category) {
@@ -1513,18 +1094,7 @@ const getProjectView = async (req, res, next) => {
 
     const allTasks = milestones.flatMap((m) => m.tasks);
 
-    // Per-ROLE task counts (Tasks/Done/Pending/Units), from the same PMS-status +
-    // task_info-overlay join the Task Info tab already computed above.
-    //
-    // Joined by ROLE, not emp_id: task_info.emp_id is just PMS's own raw task assignee,
-    // read-only everywhere in the app (EditTaskDrawer shows it as "Task Owner" and never lets
-    // anyone change it) — it's whoever PMS's project data happens to list, not necessarily
-    // anyone on our effort_estimate team. task_info.role, on the other hand, IS user-set (the
-    // Edit Task drawer's Role field, from the same role_task_catalog roles Effort Estimate
-    // uses), so it's the one real link between a task and an effort_estimate row. Caveat: if
-    // two different people share the same role in Effort Estimate, both currently get credited
-    // with that role's full task/unit stats, since task_info has no per-person task assignment
-    // of its own — flagged here rather than silently double-counted without explanation.
+    // Per-role task counts (Tasks/Done/Pending/Units)
     const taskStatsByRole = new Map();
     for (const t of allTasks) {
       if (!t.role) continue; // no role overlay set on this task yet — not counted
@@ -1544,11 +1114,7 @@ const getProjectView = async (req, res, next) => {
     }
     const EMPTY_STATS = { tasks: 0, done: 0, pending: 0, units: 0 };
 
-    // Per-ASSIGNEE task counts: who PMS says the task is assigned to (tasksDetails.emp_id, falling
-    // back to the assignee's name). This is what the user sees as the task Owner, and it does NOT
-    // depend on the Role/Task Type/Unit overlay having been filled in for every task — a freshly
-    // imported project usually has no role on its tasks yet, which made the role-only join above
-    // give every member 0 tasks (and an empty Work Allocation pie).
+    // Per-assignee task counts from PMS
     const normName = (v) =>
       String(v ?? "")
         .trim()
@@ -1561,17 +1127,20 @@ const getProjectView = async (req, res, next) => {
           done: 0,
           pending: 0,
           units: 0,
+          pendingTasks: [],
         });
       }
       const st = taskStatsByAssignee.get(key);
       st.tasks += 1;
       st.units += Number(t.unit) || 0;
       if (normalizeTaskStatus(t.status) === "completed") st.done += 1;
-      else st.pending += 1;
+      else {
+        st.pending += 1;
+        st.pendingTasks.push(t);
+      }
     };
     for (const t of allTasks) {
-      // Registered under BOTH id and name (when both exist) so a member can be matched either way;
-      // a member only ever reads ONE of the two keys, so nothing is double-counted.
+      // Registered under BOTH id and name (when both exist) so a member can be matched either way
       if (t.pms_emp_id != null && t.pms_emp_id !== "")
         addAssigneeStat(`id:${normName(t.pms_emp_id)}`, t);
       if (t.owner) addAssigneeStat(`name:${normName(t.owner)}`, t);
@@ -1581,9 +1150,7 @@ const getProjectView = async (req, res, next) => {
       taskStatsByAssignee.get(`name:${normName(empName)}`) ||
       null;
 
-    // Team Members table: one row per person (a person can hold more than one role — see the
-    // multi-role Effort Estimate fix — so their alloc_hours AND task/unit stats here are summed
-    // across all their effort_estimate rows/roles).
+    // Team Members table: one row per person
     const teamMembersMap = new Map();
     for (const row of effortRows) {
       if (!teamMembersMap.has(row.emp_id)) {
@@ -1603,16 +1170,13 @@ const getProjectView = async (req, res, next) => {
       }
       const m = teamMembersMap.get(row.emp_id);
       m.alloc_hours += Number(row.total_hours) || 0;
-      // A role's task/unit stats are credited once per distinct role, so a person with two
-      // effort rows under the same role isn't double-counted.
+      // Role stats are credited once per distinct role
       if (row.role && !m.roles.includes(row.role)) {
         m.roles.push(row.role);
         m.roleStats.push(taskStatsByRole.get(row.role) || EMPTY_STATS);
       }
     }
-    // Task stats: the member's own PMS-assigned tasks when there are any; otherwise fall back to the
-    // role-based credit (the previous behaviour) so nothing regresses for projects whose PMS
-    // assignees can't be matched to the effort-estimate team.
+    // Task stats: the member's own PMS-assigned tasks when there are any
     for (const m of teamMembersMap.values()) {
       const own = assigneeStatsFor(m.emp_id, m.emp_name);
       const st =
@@ -1632,14 +1196,7 @@ const getProjectView = async (req, res, next) => {
       m.units = st.units;
     }
 
-    // Also surface PMS-assigned employees who have real tasks on this project but haven't been
-    // added to Effort Estimate yet — otherwise a project with live PMS work in progress shows
-    // "No team members assigned yet." on Overview, which isn't accurate. Grouped by the same
-    // identity scheme used above (pms_emp_id when PMS gives one, else the raw assignee name),
-    // skipping anyone already covered via effort_estimate. alloc_hours stays 0 (nothing
-    // allocated yet, not unknown) and fills in once someone adds them to Effort Estimate —
-    // effort_estimate rows are built first above, so this only ever fills a gap, never
-    // overwrites one.
+    // Also include PMS assignees not yet added to Effort Estimate
     const pmsOnlyByIdentity = new Map(); // key: same id:/name: scheme as taskStatsByAssignee
     for (const t of allTasks) {
       const key =
@@ -1663,9 +1220,7 @@ const getProjectView = async (req, res, next) => {
       else entry.stats.pending += 1;
     }
     for (const { emp_id, emp_name, stats } of pmsOnlyByIdentity.values()) {
-      // Skip if this person is already covered via an effort_estimate row, matched the same
-      // way (id or name) the rest of this function does — nobody already counted above gets a
-      // duplicate, lower-detail row here.
+      // Skip people already covered by an effort_estimate row
       const already = [...teamMembersMap.values()].some(
         (m) =>
           (emp_id != null && normName(m.emp_id) === normName(emp_id)) ||
@@ -1687,8 +1242,7 @@ const getProjectView = async (req, res, next) => {
       });
     }
 
-    // Include employees who have HRMS timesheets for this project's category even when they
-    // have no PMS tasks or effort-estimate row. Their task and allocation values remain zero.
+    // Also include employees with HRMS timesheets for this project but no PMS tasks
     for (const [employeeId, hrmsEmployee] of hrmsEmployeesByEmpId) {
       const existingMember = [...teamMembersMap.values()].find(
         (m) =>
@@ -1699,8 +1253,7 @@ const getProjectView = async (req, res, next) => {
       );
       if (existingMember) {
         existingMember.emp_id ??= hrmsEmployee.employee_id;
-        existingMember.logged_hours =
-          loggedHoursByEmpId.get(employeeId) || 0;
+        existingMember.logged_hours = loggedHoursByEmpId.get(employeeId) || 0;
         continue;
       }
 
@@ -1726,15 +1279,26 @@ const getProjectView = async (req, res, next) => {
       }),
     );
 
-    // Task Allocation & Timesheet Details table: ONE row per person (same grouping as the Team
-    // Members table above). A person with several roles (e.g. BE Dev + DevOps) shows all their
-    // roles in one cell, the SUM of their allocated hours across those roles, and their single
-    // HRMS logged-hours total — HRMS tracks logged hours per employee, not per role, so splitting
-    // into one row per role would show the same logged total against each role and look like it
-    // was logged twice.
+    // Task Allocation & Timesheet Details table: one row per person
     const task_allocation = team_members.map((m) => {
       const allocHours = Math.round(m.alloc_hours * 100) / 100;
       const loggedHours = m.logged_hours;
+      // One member's pending tasks, keyed as one person so same-date days count once
+      const memberPendingHours = pendingTaskHours(
+        (assigneeStatsFor(m.emp_id, m.emp_name)?.pendingTasks || []).map(
+          (t) => ({
+            ...t,
+            pms_emp_id: "member",
+          }),
+        ),
+      );
+      const memberStatus = memberTaskStatus({
+        tasks: m.tasks,
+        pending: m.pending,
+        allocHours,
+        loggedHours,
+        pendingHours: memberPendingHours,
+      });
       return {
         emp_id: m.emp_id,
         emp_name: m.emp_name,
@@ -1749,27 +1313,19 @@ const getProjectView = async (req, res, next) => {
         progress_percent:
           m.tasks > 0 ? Math.round((m.done / m.tasks) * 100) : 0,
         logged_hours: loggedHours,
-        // 0 logged hours against a real allocation IS under-utilization, not "unknown". Only
-        // "nothing allocated to compare against" is null (renders `—`).
+        // 0 logged hours against a real allocation IS under-utilization, not "unknown"
         variance_hours:
           allocHours > 0
             ? Math.round((loggedHours - allocHours) * 100) / 100
             : null,
-        // Confirmed rule: Logged > Allocated by more than 1h = Over Utilized, Logged < Allocated
-        // by more than 1h = Under Utilized, within ±1h = Optimally Used.
-        status:
-          allocHours > 0
-            ? loggedHours - allocHours > 1
-              ? "Over Utilized"
-              : allocHours - loggedHours > 1
-                ? "Under Utilized"
-                : "Optimally Used"
-            : null,
+        pending_task_hours: memberPendingHours,
+        // Completed / In Progress with On Time / Delayed (helpers/projectHealth.js memberTaskStatus)
+        status: memberStatus.status,
+        sub_status: memberStatus.subStatus,
       };
     });
 
-    // Project-wide completion % (the header's "Completion" stat) — completed / total tasks
-    // across every milestone, same task-status data as everything else above.
+    // Project-wide completion % (the header's "Completion" stat)
     const completion_percent =
       allTasks.length === 0
         ? 0
@@ -1781,29 +1337,31 @@ const getProjectView = async (req, res, next) => {
               100,
           );
 
+    // Sum of the per-member logged hours shown in the Team Members table
+    const totalHoursUtilized = team_members.reduce(
+      (sum, m) => sum + (Number(m.logged_hours) || 0),
+      0,
+    );
+    const totalPendingTaskHours = pendingTaskHours(allTasks);
+
     const overview = {
       completion_percent,
       team_members_count: team_members.length,
       total_units: allTasks.reduce((sum, t) => sum + (Number(t.unit) || 0), 0),
       total_hours_allocated: effort_estimates.overall_total_hours,
-      // Sum of the SAME per-team-member logged hours shown in the Team Members table above (one
-      // real HRMS total per distinct employee) — not summed from task_allocation, which would
-      // double-count a multi-role person's hours once per role.
-      total_hours_utilized: team_members.reduce(
-        (sum, m) => sum + (Number(m.logged_hours) || 0),
-        0,
+      total_hours_utilized: totalHoursUtilized,
+      total_pending_task_hours: totalPendingTaskHours,
+      hours_health: hoursHealth(
+        effort_estimates.overall_total_hours,
+        totalHoursUtilized,
+        totalPendingTaskHours,
       ),
       risk: null,
       team_members,
       task_allocation,
     };
 
-    // ── Document Checklist tab ──────────────────────────────────────────
-    // LEFT JOIN so every one of the 16 document_master rows shows up even
-    // when nothing has been linked yet for this project (unset, "—").
-    // uploaded_by is stored as an emp_id (whoever was logged in when the link was added,
-    // from req.user.emp_id) — never a name — and resolved live from HRMS (empNameMap, fetched
-    // once above), not master.emp, same principle as effort_estimate's emp_name.
+    // Document Checklist tab: LEFT JOIN so every master document shows up
     const documents = await query(
       `SELECT dm.document_id, dm.document_name,
               dc.sharepoint_url, dc.status, dc.uploaded_by AS uploaded_by_emp_id,
@@ -1815,9 +1373,7 @@ const getProjectView = async (req, res, next) => {
       [projectInfoId],
     );
 
-    // Custom documents ("Add Document" on the frontend, not one of the 16 document_master
-    // rows) have document_id NULL, so the LEFT JOIN above can never surface them — it only ever
-    // walks document_master's fixed list. Fetch those separately and append them.
+    // Custom documents (no document_master row)
     const customDocuments = await query(
       `SELECT dc.custom_document_name, dc.sharepoint_url, dc.status,
               dc.uploaded_by AS uploaded_by_emp_id, dc.uploaded_date
@@ -1832,8 +1388,7 @@ const getProjectView = async (req, res, next) => {
         document_id: doc.document_id,
         document_name: doc.document_name,
         sharepoint_url: doc.sharepoint_url || null,
-        // doc.status is NULL only when the LEFT JOIN found no document_checklist row — i.e.
-        // nothing has been linked yet. "—" (not the word "Pending") for a genuinely unset value.
+        // doc.status is NULL only when the LEFT JOIN found no document_checklist row
         status: doc.status || "—",
         uploaded_by: empNameMap.get(String(doc.uploaded_by_emp_id)) || null,
         uploaded_date: doc.uploaded_date || null,
@@ -1842,10 +1397,6 @@ const getProjectView = async (req, res, next) => {
         document_id: null,
         document_name: doc.custom_document_name,
         sharepoint_url: doc.sharepoint_url || null,
-        // Same fix — this query already filters to rows that exist in document_checklist, so
-        // doc.status should always be set, but if it were ever unexpectedly empty, "—" is
-        // honest; the old "Uploaded" fallback would have claimed a document was uploaded when
-        // we didn't actually know that.
         status: doc.status || "—",
         uploaded_by: empNameMap.get(String(doc.uploaded_by_emp_id)) || null,
         uploaded_date: doc.uploaded_date || null,
@@ -1864,28 +1415,7 @@ const getProjectView = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────
-// PUT /api/import-project/:projectInfoId
-// The "Overall Edit" — updates locally-owned data across all tabs in one
-// call. Never touches PMS-owned fields (those aren't accepted here at
-// all); everything below is an upsert against OUR tables, same principle
-// as agreed for task edits: insert-if-missing, update-if-exists, never a
-// destructive rewrite of something tied to immutable PMS identifiers.
-//
-//   - project_info: plain UPDATE — only fields we own (project_type,
-//     nbd_id, o2d_id, project_code, sub_category)
-//   - task_info: upsert per task, keyed by (project_info_id, task_id) —
-//     requires a UNIQUE KEY on that pair (see DB note). Only
-//     role/task_type/unit/emp_id are written, same as Create Project
-//   - effort_estimate: full replace (delete then re-insert what was sent)
-//     — there's no natural per-row identifier to upsert against here, so
-//     this tab is always resubmitted in full from the frontend
-//   - document_checklist: upsert per document_id, keyed by
-//     (project_info_id, document_id) — also requires a UNIQUE KEY (see DB
-//     note); only rows with a sharepoint_url are written/updated
-//
-// Wrapped in one transaction — if anything fails, nothing changes.
-// ─────────────────────────────────────────────────────────────────────────
+// PUT /api/import-project/:projectInfoId — updates only the sections sent in the body
 const updateProjectInfo = async (req, res, next) => {
   const { projectInfoId } = req.params;
   const {
@@ -1895,11 +1425,7 @@ const updateProjectInfo = async (req, res, next) => {
     documents = [],
   } = req.body || {};
 
-  // Each section is only touched when the client actually sent it, so a single tab (Project Info,
-  // Task Info, Effort Details or Documents Checklist) can save on its own without wiping the
-  // others — most importantly, effort_estimate is a full replace and must never run unless the
-  // Effort tab's rows were sent. The Import wizard and older clients send every section, so
-  // their behaviour is unchanged.
+  // Each section is only touched when it is sent
   const body = req.body || {};
   const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
   const touchProjectInfo = has("project_info");
@@ -1953,8 +1479,7 @@ const updateProjectInfo = async (req, res, next) => {
         ],
       );
 
-    // Only touched when the frontend sends the field, so an older client that doesn't know
-    // about Tech Stack can never wipe a project's saved selections.
+    // Only updated when tech_stack_ids is sent
     if (touchProjectInfo && Array.isArray(tech_stack_ids)) {
       await connection.execute(
         `UPDATE project_info SET tech_stack_ids = ? WHERE project_info_id = ?`,
@@ -1962,34 +1487,21 @@ const updateProjectInfo = async (req, res, next) => {
       );
     }
 
-    // ── task_info (upsert) ───────────────────────────────────────────────
+    // task_info upsert: role/task_type/unit are not written, so existing values stay
     for (const task of Array.isArray(tasks) ? tasks : []) {
-      const { pms_task_id, task_uuid, emp_id, role, task_type, unit } = task;
+      const { pms_task_id, task_uuid, emp_id } = task;
 
       if (!pms_task_id) {
         continue;
       }
 
       await connection.execute(
-        `INSERT INTO task_info (project_info_id, task_id, task_uuid, emp_id, role, task_type, unit)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO task_info (project_info_id, task_id, task_uuid, emp_id)
+         VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
-           -- COALESCE so an older client/payload that doesn't send task_uuid never wipes one
-           -- we already stored (e.g. backfilled by getProjectView) with a null.
            task_uuid = COALESCE(VALUES(task_uuid), task_uuid),
-           emp_id = VALUES(emp_id),
-           role = VALUES(role),
-           task_type = VALUES(task_type),
-           unit = VALUES(unit)`,
-        [
-          projectInfoId,
-          pms_task_id,
-          task_uuid || null,
-          emp_id || null,
-          role || null,
-          task_type || null,
-          unit || null,
-        ],
+           emp_id = VALUES(emp_id)`,
+        [projectInfoId, pms_task_id, task_uuid || null, emp_id || null],
       );
     }
 
@@ -2020,8 +1532,6 @@ const updateProjectInfo = async (req, res, next) => {
           projectInfoId,
           emp_id,
           role,
-          // Same `?? null` fix as Create Project — 0 is a legitimate effort/buffer day count,
-          // not a missing value, and `||` was silently nulling it out (violating NOT NULL).
           effort_days ?? null,
           effortHours,
           buffer_days ?? null,
@@ -2031,13 +1541,7 @@ const updateProjectInfo = async (req, res, next) => {
       );
     }
 
-    // ── document_checklist (upsert) ─────────────────────────────────────
-    // Same document_id-OR-document_name rule as Create Project (see comment there). Note the
-    // upsert (ON DUPLICATE KEY) only actually re-uses a row for the document_master case — a
-    // custom document has document_id NULL, and MySQL treats every NULL as distinct for a
-    // unique key, so re-submitting the same custom document name on a later edit currently
-    // inserts a new row rather than updating the old one. Fine for now (nothing edits a custom
-    // document's link yet), but worth a real dedupe key (e.g. on document_name) if that's added.
+    // document_checklist upsert: same rule as Create Project
     for (const doc of Array.isArray(documents) ? documents : []) {
       const { document_id, document_name, sharepoint_url } = doc;
 
@@ -2066,15 +1570,9 @@ const updateProjectInfo = async (req, res, next) => {
 
     await connection.commit();
 
-    // Same best-effort mirror as Create Project — covers both single-task edit (tasks.length
-    // === 1) and bulk edit (tasks.length > 1), since both go through this one endpoint/loop.
-    const uatToken = getUatToken(req.user?.emp_id);
-    const pmsSyncWarnings = await syncTasksToAhanaPilot(uatToken, tasks);
-
     return res.status(200).json({
       message: "Project updated successfully",
       project_info_id: Number(projectInfoId),
-      ...(pmsSyncWarnings.length ? { pms_sync_warnings: pmsSyncWarnings } : {}),
     });
   } catch (err) {
     if (connection) {
