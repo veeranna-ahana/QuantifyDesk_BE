@@ -19,75 +19,43 @@ const {
   getProjectView,
 } = require("../controller/importProject.controller");
 
-// ── Projects Table ───────────────────────────────────────────────────────
-// GET /api/import-project — list all imported projects, PMS fields merged
-// live at read-time, for the main Projects table/listing screen.
+// GET /api/import-project — Projects table
 router.get("/", authMiddleware, getImportedProjects);
 
-// ── Step 1: Project Info ────────────────────────────────────────────────
-// GET /api/import-project/pms-project-titles — unique PMS project titles,
-// for Step 1's searchable dropdown (replaces the old free-text PMS ID input,
-// since PMS mints a new project_id per version of the same project).
+// Step 1: PMS project titles
 router.get("/pms-project-titles", authMiddleware, getPmsProjectTitles);
-// GET /api/import-project/pms-project-id-by-title?project_title=X —
-// resolves a chosen title to PMS's current (latest-version) project_id.
+// Step 1: title → current PMS project_id
 router.get("/pms-project-id-by-title", authMiddleware, getPmsProjectIdByTitle);
 // GET /api/import-project/pms-sync?projectId=X — fetch + pre-fill from PMS
 router.get("/pms-sync", authMiddleware, syncPmsProject);
 
-// ── Step 3: Effort Estimate ─────────────────────────────────────────────
-// GET /api/import-project/roles — distinct role headers (BA, UI, TL, FE
-// Dev, BE Dev, Tester) from role_task_catalog, for the Effort Estimate
-// screen's grouping + "+ Add Member" role dropdown.
+// Step 3: role list
 router.get("/roles", authMiddleware, getRoles);
 
-// ── Step 2: Task Info (Edit Task Details / Bulk Update) ─────────────────
-// GET /api/import-project/task-catalog?role=BA — task_name options for the
-// Task Type dropdown, filtered by the selected Role, from role_task_catalog.
+// Task names for a role
 router.get("/task-catalog", authMiddleware, getTaskCatalogByRole);
 
-// ── Step 3: Effort Estimate ─────────────────────────────────────────────
-// GET /api/import-project/employees — active employees from master.emp,
-// for the "+ Add Member" picker.
+// Step 3: active employees
 router.get("/employees", authMiddleware, getActiveEmployees);
 
-// ── Document Checklist (Step 4) "Uploaded by <you>" preview ─────────────
-// GET /api/import-project/me — resolves the logged-in user's name from
-// their own JWT's emp_id (same lookup Create Project uses server-side to
-// stamp uploaded_by), so the frontend's pre-submit preview always matches
-// what actually gets persisted.
+// Logged-in user's display name
 router.get("/me", authMiddleware, getCurrentUser);
 
-// ── Step 1: Project Info ────────────────────────────────────────────────
-// GET /api/import-project/project-types — the 3 fixed Project Type values
-// (One Time Project / Managed Service / Staff Augmentation), maintained in
-// project_type_catalog so they can change without a frontend deploy.
+// Step 1: project types
 router.get("/project-types", authMiddleware, getProjectTypes);
 // GET /api/import-project/tech-stacks — multi-select Tech Stack options from tech_stack_master.
 router.get("/tech-stacks", authMiddleware, getTechStacks);
 
-// ── Step 4: Document Checklist ──────────────────────────────────────────
-// GET /api/import-project/documents — the fixed 16-row document_master
-// list, rendered as "—" checklist entries until the user adds a
-// SharePoint link for each.
+// Step 4: document master list
 router.get("/documents", authMiddleware, getDocumentMaster);
 
-// ── Create Project (final step) ─────────────────────────────────────────
-// POST /api/import-project — persists Steps 1-4 in one call
+// Create project (wizard final step)
 router.post("/", authMiddleware, createProjectInfo);
 
-// ── View Project (Action → View icon) ───────────────────────────────────
-// GET /api/import-project/:projectInfoId — Task Info, Effort Estimate and
-// Document Checklist tabs (Project Overview and Timesheet left out for
-// now). Declared after the other literal GET routes above so it doesn't
-// shadow /pms-sync, /roles, /documents.
+// View project (declared after the literal GET routes so it doesn't shadow them)
 router.get("/:projectInfoId", authMiddleware, getProjectView);
 
-// ── Overall Edit (Action → Edit icon) ───────────────────────────────────
-// PUT /api/import-project/:projectInfoId — updates locally-owned data
-// across all tabs (project_info, task_info, effort_estimate,
-// document_checklist) in one call. PMS-owned fields are never accepted
-// here — they always come live from PMS.
+// Update project sections
 router.put("/:projectInfoId", authMiddleware, updateProjectInfo);
 
 module.exports = router;
@@ -335,102 +303,6 @@ module.exports = router;
 
 /**
  * @swagger
- * /import-project/pms-task-overlay:
- *   get:
- *     summary: PMS pull — role/task_type/unit overlay for a project's tasks
- *     description: |
- *       Called by the PMS team's own server (not a logged-in app user) to read the
- *       role/task_type/unit values set in this app's Task Info / Edit Task Details screen,
- *       keyed by PMS's own project_id and task_id.
- *
- *       ### Why this exists:
- *       This replaces a previous design where this app wrote role/task_type/unit directly
- *       into PMS's own database (`ahana_pilot.milestone_tasks`) right after every Create/Edit
- *       Project. That push-based mirror has been removed — this app no longer holds or needs
- *       any credentials for PMS's database. PMS now pulls the same data from us instead,
- *       through this endpoint, whenever it needs it.
- *
- *       ### Key Features:
- *       - Resolves `projectId` (PMS's project_id) to our internal `project_info_id`, then reads
- *         `task_info` rows for that project
- *       - `taskId` (optional) narrows the result to a single task
- *       - Only `role`/`task_type`/`unit` are returned — the exact same 3 fields the old
- *         push-based mirror used to write, nothing more
- *       - A task nobody has set a Role/Task Type/Unit for yet (no `task_info` row at all) is
- *         simply left out of `tasks[]`, rather than returned with fabricated/guessed nulls
- *
- *       ### Authentication:
- *       NOT the normal app JWT (`authMiddleware`) — this is a service-to-service call from
- *       PMS's own server. Requires a shared secret in the `X-API-Key` header, matching the
- *       `PMS_SYNC_API_KEY` environment variable. Coordinate the actual key value with the PMS
- *       team out of band (never commit it); if PMS already has a different service-to-service
- *       auth convention (mTLS, OAuth client credentials, IP allowlisting), this scheme can be
- *       swapped for that instead.
- *
- *     tags: [Import Project]
- *     security:
- *       - apiKeyAuth: []
- *
- *     parameters:
- *       - in: query
- *         name: projectId
- *         required: true
- *         schema:
- *           type: string
- *         description: PMS project ID
- *         example: "2"
- *       - in: query
- *         name: taskId
- *         required: false
- *         schema:
- *           type: string
- *         description: PMS task ID, to narrow the result to one task
- *         example: "1024"
- *
- *     responses:
- *       200:
- *         description: Role/task_type/unit overlay retrieved successfully
- *         content:
- *           application/json:
- *             example:
- *               project_id: "2"
- *               tasks:
- *                 - task_id: "1024"
- *                   role: "BA"
- *                   task_type: "Analysis"
- *                   unit: 98
- *                 - task_id: "1025"
- *                   role: "FE Dev"
- *                   task_type: "UI design/ Figma"
- *                   unit: 40
- *
- *       400:
- *         description: Bad Request - projectId missing
- *         content:
- *           application/json:
- *             example:
- *               message: "projectId (PMS project ID) is required"
- *
- *       401:
- *         description: Unauthorized - missing or invalid X-API-Key
- *         content:
- *           application/json:
- *             example:
- *               message: "Invalid or missing API key."
- *
- *       404:
- *         description: No imported project found for this PMS project ID
- *         content:
- *           application/json:
- *             example:
- *               message: "No imported project found for PMS project ID \"2\"."
- *
- *       500:
- *         $ref: '#/components/responses/InternalServerError'
- */
-
-/**
- * @swagger
  * /import-project/roles:
  *   get:
  *     summary: Get Distinct Roles for Effort Estimate
@@ -559,23 +431,15 @@ module.exports = router;
  *       - Single DB transaction across `project_info`, `task_info`,
  *         `effort_estimate`, `document_checklist` — if anything fails,
  *         nothing is persisted
- *       - `tasks[]` rows are optional per-field: `emp_id`/`role`/`task_type`/
- *         `unit` may all be omitted on creation (they belong to Edit Task
- *         Details) — only `pms_task_id` is required per task row
+ *       - `tasks[]` rows hold `pms_task_id` (required), `task_uuid` and
+ *         `emp_id` only; Task Info is read-only, so no role/task_type/unit
  *       - `risk_category`, `remark` and `allocation` are all PMS-owned and
  *         live — they are NOT part of this payload and are never persisted
  *         by us; they always come from PMS at read-time (pms-sync/View)
- *       - The "Bulk Update" action on the Task Info screen (role/task_type/
- *         unit applied to several selected tasks at once) is a frontend
- *         convenience only — it just sets the same values across multiple
- *         entries in `tasks[]` before submitting; no separate API for it
  *       - `documents[]` only needs entries the user actually linked; any
  *         document type left unlinked simply has no row and renders
  *         unset ("—") on the frontend
  *       - `tasks[]` and `effort_estimates[]` may both be empty arrays
- *       - Role/task_type/unit set here are available to the PMS team via
- *         `GET /import-project/pms-task-overlay` — this app no longer
- *         writes that data into PMS's own database itself
  *
  *       ### Use Cases:
  *       - Final "Create Project" action on the Import Project wizard
@@ -640,22 +504,13 @@ module.exports = router;
  *                     pms_task_id:
  *                       type: string
  *                       example: "1024"
+ *                     task_uuid:
+ *                       type: string
+ *                       nullable: true
  *                     emp_id:
  *                       type: string
  *                       nullable: true
  *                       example: "AS00472"
- *                     role:
- *                       type: string
- *                       nullable: true
- *                       example: "BA"
- *                     task_type:
- *                       type: string
- *                       nullable: true
- *                       example: "Analysis"
- *                     unit:
- *                       type: number
- *                       nullable: true
- *                       example: 98
  *               effort_estimates:
  *                 type: array
  *                 items:
@@ -704,9 +559,6 @@ module.exports = router;
  *             tasks:
  *               - pms_task_id: "1024"
  *                 emp_id: "AS00472"
- *                 role: "BA"
- *                 task_type: "Analysis"
- *                 unit: 98
  *             effort_estimates:
  *               - emp_id: "AS00717"
  *                 role: "BA"
@@ -932,8 +784,8 @@ module.exports = router;
  *         saved when it is sent as an array
  *       - `tasks[]`: upsert per task, keyed by (project_info_id,
  *         pms_task_id) — insert-if-missing, update-if-exists. Only
- *         `emp_id`/`role`/`task_type`/`unit` are written, same as Create
- *         Project. Requires a UNIQUE KEY on `task_info
+ *         `task_uuid`/`emp_id` are written; existing role/task_type/unit
+ *         values are left untouched. Requires a UNIQUE KEY on `task_info
  *         (project_info_id, task_id)`
  *       - `effort_estimates[]`: full replace — all of this project's
  *         existing `effort_estimate` rows are deleted and replaced with
@@ -946,9 +798,6 @@ module.exports = router;
  *         written/updated; requires a UNIQUE KEY on `document_checklist
  *         (project_info_id, document_id)`
  *       - 404 if `projectInfoId` doesn't exist in our DB
- *       - Role/task_type/unit changed here are immediately reflected in
- *         `GET /import-project/pms-task-overlay` — this app no longer
- *         writes that data into PMS's own database itself
  *
  *       ### Authentication:
  *       This app's own Bearer token (not the PMS UAT token — no PMS call
@@ -1018,22 +867,13 @@ module.exports = router;
  *                     pms_task_id:
  *                       type: string
  *                       example: "1024"
+ *                     task_uuid:
+ *                       type: string
+ *                       nullable: true
  *                     emp_id:
  *                       type: string
  *                       nullable: true
  *                       example: "AS00472"
- *                     role:
- *                       type: string
- *                       nullable: true
- *                       example: "BA"
- *                     task_type:
- *                       type: string
- *                       nullable: true
- *                       example: "Analysis"
- *                     unit:
- *                       type: number
- *                       nullable: true
- *                       example: 98
  *               effort_estimates:
  *                 type: array
  *                 description: Full replacement list — resubmit every row for this project, not just changed ones
@@ -1082,9 +922,6 @@ module.exports = router;
  *             tasks:
  *               - pms_task_id: "1024"
  *                 emp_id: "AS00472"
- *                 role: "BA"
- *                 task_type: "Analysis"
- *                 unit: 98
  *             effort_estimates:
  *               - emp_id: "AS00717"
  *                 role: "BA"

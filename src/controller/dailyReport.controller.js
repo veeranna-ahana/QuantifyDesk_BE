@@ -505,10 +505,16 @@ const getDailyReportOverview = async (req, res, next) => {
     const projects = activeRows.map((row, index) => {
       const pmsProject = pmsByProjectId.get(String(row.project_id));
       const detailResult = detailResults[index];
-      const { tasks: allPmsTasks } =
+      const { tasks: allPmsTasks, milestones: pmsMilestones = [] } =
         detailResult.status === "fulfilled"
           ? extractProjectDetails(detailResult.value)
-          : { tasks: [] };
+          : { tasks: [], milestones: [] };
+      const milestoneNameById = new Map(
+        pmsMilestones.map((m) => [
+          String(m.milestone_id),
+          m.milestone_title || m.milestone_name || null,
+        ]),
+      );
       const taskInfoMap = taskInfoMaps[index];
 
       // Overall milestone completion — NOT date-scoped, uses every task the project has.
@@ -594,11 +600,9 @@ const getDailyReportOverview = async (req, res, next) => {
           task_uuid: shaped.task_uuid,
           classification,
           taskName: shaped.task_title || "—",
+          milestoneName:
+            milestoneNameById.get(String(shaped.project_milestone_id)) || null,
           ownerName: shaped.emp_name || shaped.emp_id || "—",
-          role: shaped.role,
-          ownerRole: shaped.role,
-          taskType: shaped.task_type,
-          unit: shaped.unit,
           // PMS has no task-level risk category yet (same limitation as Task Info) — left
           // null; ReportTaskTable.jsx already shows "NA" for a missing value here.
           riskCategory: null,

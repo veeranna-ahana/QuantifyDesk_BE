@@ -53,9 +53,6 @@ const allowedOrigins = process.env.ALLOWED_ORIGINS
       .filter(Boolean)
   : [];
 
-console.log("ALLOWED ORIGINS:", allowedOrigins);
-console.log("BACKEND PORT:", process.env.PORT);
-
 // const corsOptions = {
 //   origin: [
 //     "http://172.16.20.61:5173",
