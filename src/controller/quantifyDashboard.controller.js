@@ -8,10 +8,12 @@ const {
 } = require("../../helpers/pmsHelper");
 const { getEmployeeNameMapFromHRMS } = require("./hrms.controller");
 const {
+  MAIN_STATUS,
+  SUB_STATUS,
+  HEALTH_BUCKETS,
   normalizeTaskStatus,
-  classifyProject,
-  healthBucketLabel,
-  distributionBucketLabel,
+  classifyPmsProject,
+  healthBucketKey,
 } = require("../../helpers/projectHealth");
 const {
   buildPmsLookupsByTitle,
@@ -20,103 +22,58 @@ const {
 
 const HOURS_PER_DAY = 8; // adjust if the org uses a different value
 
-// ============================================================================
-// Quantify Dashboard
-//
-// Separate on purpose from importProject.controller.js — this is its own
-// feature (the main Dashboard screen), not part of the Import Project
-// wizard itself, so it gets its own controller/routes file pair. Named
-// "quantifyDashboard" (not "dashboard") to stay distinct from the
-// pre-existing src/controller/dashboard.controller.js (an unrelated
-// dashboard from the old application) and avoid any confusion between
-// the two.
-//
-// PMS calls go through helpers/pmsHelper.js's pmsGet, the same shared
-// helper every other PMS-calling controller now uses (importProject,
-// dailyReport) — no more per-file PMS_CONFIG/getPMSHeaders/axios copies.
-// The auth pattern is unchanged: getUatToken(emp_id) from pmsTokenStore.js.
-//
-// normalizeTaskStatus / classifyProject / healthBucketLabel / distributionBucketLabel used to be
-// defined locally in this file. They're now in helpers/projectHealth.js, shared with
-// importProject.controller.js's Project Overview tab, so both screens compute the exact same
-// status for the exact same project — see that module's header comment for why (a project could
-// previously show "On Hold" on Project Overview but "In Progress" on this Dashboard).
-// ============================================================================
+const emptyCards = () => ({
+  all_projects: 0,
+  in_progress: { total: 0, on_time: 0, delayed: 0 },
+  on_hold: { total: 0 },
+  completed: { total: 0, on_time: 0, delayed: 0 },
+});
 
-// ─────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/dashboard/overview
-// One combined API for the Dashboard's Cards, Project Health Overview,
-// Project Status Distribution and Project Delivery Performance table.
-// Scoped ONLY to projects that have gone through our Import Project
-// wizard (our own project_info rows) — not every PMS project.
-//
-// Bundled into one call on purpose: Cards/Health Overview/Status
-// Distribution all need the exact same input (one PMS getAllProjects
-// call, matched to our project_info rows — same pattern
-// importProject.controller.js's getImportedProjects already uses).
-// Splitting these into separate endpoints would mean the frontend
-// re-fetches that identical PMS data 3 times for no benefit.
-//
-// The Delivery Performance table additionally needs each project's
-// completion % (units come from our own task_info). There is no bulk PMS
-// endpoint for milestones/tasks across all projects (confirmed), so this
-// falls back to one getProjectDetails call per imported project, run in
-// parallel via Promise.allSettled so one PMS failure doesn't take down the
-// whole dashboard — that project's row just renders with completion 0/
-// unknown instead.
-//
-// Risk column is intentionally always null for now — risk_category isn't
-// live on PMS's task payload yet; once it is, Delivery Performance can
-// roll it up per project.
-// ─────────────────────────────────────────────────────────────────────────
+const toBuckets = (counts, totalProjects) =>
+  HEALTH_BUCKETS.map((b) => ({
+    ...b,
+    count: counts[b.key] || 0,
+    percentage:
+      totalProjects === 0
+        ? 0
+        : Math.round(((counts[b.key] || 0) / totalProjects) * 100),
+  }));
+
+function addToCards(cards, classification) {
+  if (!classification) return;
+  const subKey =
+    classification.subStatus === SUB_STATUS.DELAYED ? "delayed" : "on_time";
+  if (classification.status === MAIN_STATUS.ON_HOLD) {
+    cards.on_hold.total += 1;
+  } else if (classification.status === MAIN_STATUS.COMPLETED) {
+    cards.completed.total += 1;
+    cards.completed[subKey] += 1;
+  } else {
+    cards.in_progress.total += 1;
+    cards.in_progress[subKey] += 1;
+  }
+}
+
+// GET /api/import-project/dashboard/overview — cards, health overview, distribution and delivery table
 const getDashboardOverview = async (req, res, next) => {
   try {
     const localRows = await query(
-      // project_title is needed by resolveCurrentPmsProject below (it's the only field PMS
-      // keeps stable across a version bump, so it's the match key for re-pointing a stale id).
       `SELECT project_info_id, project_id, project_code, project_title
          FROM project_info
         ORDER BY project_info_id DESC`,
     );
 
-    const emptyResponse = {
-      cards: { all_projects: 0, in_progress: 0, completed: 0, delayed: 0 },
-      health_overview: {
-        total_projects: 0,
-        buckets: [
-          "On Track",
-          "In Progress",
-          "At Risk",
-          "Delayed",
-          "On Hold",
-          "Completed",
-        ].map((status) => ({
-          status,
-          count: 0,
-          percentage: 0,
-        })),
-      },
-      status_distribution: {
-        total_projects: 0,
-        buckets: ["Active", "Completed", "On Hold", "Delayed"].map(
-          (status) => ({
-            status,
-            count: 0,
-            percentage: 0,
-          }),
-        ),
-      },
-      delivery_performance: [],
-    };
-
     if (localRows.length === 0) {
-      return res.status(200).json(emptyResponse);
+      const buckets = toBuckets({}, 0);
+      return res.status(200).json({
+        cards: emptyCards(),
+        health_overview: { total_projects: 0, buckets },
+        status_distribution: { total_projects: 0, buckets },
+        delivery_performance: [],
+      });
     }
 
-    // authMiddleware has already verified our own JWT and set req.user.
-    // PMS needs the original UAT token cached at login, same as pms-sync.
-    const empId = req.user?.emp_id;
-    const uatToken = getUatToken(empId);
+    const uatToken = getUatToken(req.user?.emp_id);
     if (!uatToken) {
       return res.status(401).json({
         message:
@@ -124,7 +81,6 @@ const getDashboardOverview = async (req, res, next) => {
       });
     }
 
-    // ── One PMS call for status/title/dates across ALL our projects ───────
     let pmsProjects = [];
     try {
       const data = await pmsGet(uatToken, "/api/pms/getAllProjects");
@@ -134,8 +90,6 @@ const getDashboardOverview = async (req, res, next) => {
         "Error fetching PMS projects for dashboard:",
         pmsErr.message,
       );
-      // Fall through with pmsProjects = [] — every project degrades to
-      // "unknown status" below rather than failing the whole dashboard.
     }
 
     const pmsByProjectId = new Map(
@@ -151,7 +105,6 @@ const getDashboardOverview = async (req, res, next) => {
       );
     }
 
-    // ── Our own units total per project (task_info.unit), one query ───────
     const unitRows = await query(
       `SELECT project_info_id, SUM(unit) AS total_units
          FROM task_info
@@ -162,9 +115,7 @@ const getDashboardOverview = async (req, res, next) => {
       unitRows.map((r) => [r.project_info_id, Number(r.total_units) || 0]),
     );
 
-    // ── Per-project PMS milestones/tasks, for completion % only ───────────
-    // No bulk PMS endpoint for this exists, so one getProjectDetails call
-    // per imported project, run in parallel.
+    // Per-project PMS tasks, used only for completion %
     const detailResults = await Promise.allSettled(
       localRows.map((row) =>
         pmsGet(uatToken, "/api/pms/getProjectDetails", {
@@ -173,59 +124,23 @@ const getDashboardOverview = async (req, res, next) => {
       ),
     );
 
-    // ── Aggregate everything per project ───────────────────────────────────
-    const cards = {
-      all_projects: localRows.length,
-      in_progress: 0,
-      completed: 0,
-      delayed: 0,
-    };
-    const healthCounts = {
-      "On Track": 0,
-      "In Progress": 0,
-      "At Risk": 0,
-      Delayed: 0,
-      // "On Hold" added — healthBucketLabel can now return it (see helpers/projectHealth.js's
-      // fix), and without a matching key here `healthCounts[healthLabel] += 1` would silently
-      // compute NaN for every On Hold project instead of throwing or counting it.
-      "On Hold": 0,
-      Completed: 0,
-    };
-    const distributionCounts = {
-      Active: 0,
-      Completed: 0,
-      "On Hold": 0,
-      Delayed: 0,
-    };
+    const cards = emptyCards();
+    cards.all_projects = localRows.length;
+    const bucketCounts = {};
 
     const deliveryPerformance = localRows.map((row, index) => {
       const pmsProject = pmsByProjectId.get(String(row.project_id));
-
-      // This project's PMS tasks, when the fan-out call for it succeeded
       const detailResult = detailResults[index];
       const detail =
         detailResult.status === "fulfilled" ? detailResult.value || {} : {};
       const safeTasks = detail.tasksDetails || detail.data?.tasksDetails || [];
 
-      const classification = classifyProject({
-        rawStatus: pmsProject?.status || null,
-        plannedStartDate: pmsProject?.planned_start_date || null,
-        plannedEndDate: pmsProject?.planned_end_date || null,
-        tasks: safeTasks,
-      });
+      const classification = classifyPmsProject(pmsProject);
+      const bucketKey = healthBucketKey(classification);
+      if (bucketKey)
+        bucketCounts[bucketKey] = (bucketCounts[bucketKey] || 0) + 1;
+      addToCards(cards, classification);
 
-      const healthLabel = healthBucketLabel(classification);
-      healthCounts[healthLabel] += 1;
-
-      // Cards use the same label as the Health Overview chart, so the numbers always agree
-      if (healthLabel === "Completed") cards.completed += 1;
-      else if (healthLabel === "Delayed") cards.delayed += 1;
-      else if (healthLabel === "In Progress") cards.in_progress += 1;
-
-      const distributionLabel = distributionBucketLabel(classification);
-      distributionCounts[distributionLabel] += 1;
-
-      // Completion % from this project's PMS tasks
       const completedTasks = safeTasks.filter(
         (t) => normalizeTaskStatus(t.status) === "completed",
       ).length;
@@ -243,29 +158,18 @@ const getDashboardOverview = async (req, res, next) => {
         task_count: safeTasks.length,
         completion_percentage: completionPercentage,
         risk: null,
-        status: healthLabel,
+        status: classification?.status || null,
+        sub_status: classification?.subStatus || null,
       };
     });
 
     const totalProjects = localRows.length;
-    const toBucketArray = (counts) =>
-      Object.entries(counts).map(([status, count]) => ({
-        status,
-        count,
-        percentage:
-          totalProjects === 0 ? 0 : Math.round((count / totalProjects) * 100),
-      }));
+    const buckets = toBuckets(bucketCounts, totalProjects);
 
     return res.status(200).json({
       cards,
-      health_overview: {
-        total_projects: totalProjects,
-        buckets: toBucketArray(healthCounts),
-      },
-      status_distribution: {
-        total_projects: totalProjects,
-        buckets: toBucketArray(distributionCounts),
-      },
+      health_overview: { total_projects: totalProjects, buckets },
+      status_distribution: { total_projects: totalProjects, buckets },
       delivery_performance: deliveryPerformance,
     });
   } catch (err) {
@@ -273,22 +177,7 @@ const getDashboardOverview = async (req, res, next) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/dashboard/all-employees
-// Employee Utilization table — every employee who has any assignment
-// (task_info row OR effort_estimate row) across imported projects, with
-// per-project and totals.
-//
-// Hours are honest, not fabricated: `logged_hours` comes from `hrms_timesheet`
-// joined by (employee_id, projectcategory_code) — if that table has no rows
-// for an employee/project yet, logged_hours is correctly 0, not a guess.
-// `assigned_hours` is derived from effort_estimate's effort_days+buffer_days
-// (our own data), so it's real wherever effort has been estimated.
-//
-// ?include_pms=true additionally fans out one PMS getProjectDetails call per
-// project per employee (slow — used for a full drill-down, not the list view).
-// ?emp_id=AS01989 filters to one employee (same shape, one-entry array).
-// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/dashboard/all-employees — Employee Utilization table
 const getAllEmployeesUtilization = async (req, res) => {
   try {
     const includePms = String(req.query.include_pms).toLowerCase() === "true";
@@ -305,9 +194,7 @@ const getAllEmployeesUtilization = async (req, res) => {
        ORDER BY a.emp_id`,
       filterEmpId ? [filterEmpId] : [],
     );
-    // Names resolved from HRMS, not master.emp — per request, employee details here must come
-    // from HRMS only. Covers every status (not just Active), so someone who's since gone
-    // inactive still shows their real name instead of falling back to a raw emp_id.
+    // Names resolved from HRMS, not master.emp
     const empNameMap = await getEmployeeNameMapFromHRMS();
 
     if (employees.length === 0) {
@@ -370,8 +257,7 @@ const getAllEmployeesUtilization = async (req, res) => {
       empIds,
     );
 
-    // Live project titles from PMS (one call, best-effort). Falls back to the title stored at
-    // import time when PMS can't be reached or no longer lists the project.
+    // Live project titles from PMS (one call, best-effort)
     const pmsTitleById = new Map();
     const correctedProjectIdByInfoId = new Map();
     const titleToken = getUatToken(req.user?.emp_id);
@@ -448,8 +334,7 @@ const getAllEmployeesUtilization = async (req, res) => {
       const assignedHours = assignedDays * HOURS_PER_DAY;
       const loggedHours = Number(r.logged_hours) || 0;
 
-      // Merge task_info's roles and effort_estimate's roles into one de-duplicated list — an
-      // employee can genuinely be "BE Dev" AND "FE Dev" on the same project.
+      // Merge task_info's roles and effort_estimate's roles into one de-duplicated list
       const mergedRoles = [
         ...new Set(
           [r.task_roles, r.effort_roles]
@@ -460,8 +345,7 @@ const getAllEmployeesUtilization = async (req, res) => {
         ),
       ];
 
-      // Corrected id, if this project's version had gone stale (resolved once above, per
-      // project_info_id) — falls back to the stored id when PMS wasn't reachable.
+      // Corrected id, if this project's version had gone stale (resolved once above, per project_info_id)
       const correctedPmsProjectId =
         correctedProjectIdByInfoId.get(r.project_info_id) || r.pms_project_id;
 
@@ -475,8 +359,7 @@ const getAllEmployeesUtilization = async (req, res) => {
           null,
         project_category_code: r.project_category_code,
 
-        // Kept for any existing caller still reading a single `role` string (first role, same
-        // as the old behavior's intent) — `roles` below is the real, complete list.
+        // First role, for callers reading a single `role`
         role: mergedRoles[0] || null,
         roles: mergedRoles,
         assigned_task_count: Number(r.assigned_task_count) || 0,
@@ -555,18 +438,7 @@ const getAllEmployeesUtilization = async (req, res) => {
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /api/import-project/dashboard/employee/:emp_id
-// One employee's drill-down: per-project task counts/status + PMS planned/
-// actual dates for THEIR OWN tasks in that project, plus assigned/logged
-// hours totals. Used for the Employee Utilization row's expanded detail.
-//
-// Auth: same pattern as every other PMS-calling endpoint in this app — the
-// UAT token cached at THIS request's own login (getUatToken(req.user.emp_id)),
-// never a token read off the request headers or an env var. The emp_id being
-// looked up (path param) is just which employee's data to return; it isn't
-// who is asking.
-// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/import-project/dashboard/employee/:emp_id — one employee's per-project drill-down
 const getEmployeeUtilization = async (req, res) => {
   try {
     const empId = req.params.emp_id || req.query.emp_id;
@@ -708,8 +580,7 @@ const getEmployeeUtilization = async (req, res) => {
           .filter(Boolean)
           .sort();
 
-        // Merge task_info's roles and effort_estimate's roles into one de-duplicated list — see
-        // the SQL comment above for why this can legitimately be more than one role.
+        // Merge task_info's roles and effort_estimate's roles into one de-duplicated list
         const mergedRoles = [
           ...new Set(
             [p.task_roles, p.effort_roles]
@@ -728,8 +599,7 @@ const getEmployeeUtilization = async (req, res) => {
           project_title: liveTitle || p.stored_title || null,
           project_category_code: p.sub_category,
 
-          // Kept for any existing caller still reading a single `role` string — `roles` below is
-          // the real, complete list.
+          // First role, for callers reading a single `role`
           role: mergedRoles[0] || null,
           roles: mergedRoles,
           assigned_task_count: Number(p.assigned_task_count) || 0,
