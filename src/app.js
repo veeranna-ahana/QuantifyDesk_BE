@@ -45,8 +45,33 @@ const monitor = monitoring.initialize({
   enabled: process.env.METRICS_ENABLED,
   collectionIntervalMs: process.env.METRICS_COLLECTION_INTERVAL_MS || 15000,
   collectors: {
-    database: false,
+    database: true,
   },
+});
+
+const {
+  quantifyPool,
+  masterPool,
+  projectCodePool,
+} = require("./config/db");
+
+monitor.mysql(quantifyPool, {
+  name: "quantify",
+  dbType: "mysql",
+  dbHost: process.env.DB_HOST,
+  dbName: process.env.DB_NAME,
+});
+monitor.mysql(masterPool, {
+  name: "master",
+  dbType: "mysql",
+  dbHost: process.env.MASTER_DB_HOST || process.env.DB_HOST,
+  dbName: process.env.MASTER_DB_NAME || "master",
+});
+monitor.mysql(projectCodePool, {
+  name: "project_code",
+  dbType: "mysql",
+  dbHost: process.env.PROJECT_CODE_DB_HOST || process.env.DB_HOST,
+  dbName: process.env.PROJECT_CODE_DB_NAME || process.env.DB_NAME,
 });
 
 monitor.winston(infoLogger);
