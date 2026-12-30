@@ -4,6 +4,13 @@ const { fetchAllEmployeesFromHrms } = require('../../services/hrmsService');
 const { pmsGet } = require("../../helpers/pmsHelper");
 const { getUatToken } = require("../../helpers/pmsTokenStore");
 
+const APP_DEV_DESIGNATION = 'Application Development';
+const isAppDevEmployee = (employee) =>
+  String(employee?.Employee_Designation || '')
+    .trim()
+    .toLowerCase()
+    .includes(APP_DEV_DESIGNATION.toLowerCase());
+
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/hrms/sync-timesheets  (manual trigger — same as cron)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -463,7 +470,7 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
     // ─── 1. Fetch all HRMS employees ─────────────────────────────────────
     const allEmployees = await fetchAllEmployeesFromHrms();
 
-    let matchedEmployees = allEmployees;
+    let matchedEmployees = allEmployees.filter(isAppDevEmployee);
 
     if (employeeIdFilter) {
       const needle = employeeIdFilter.toLowerCase();
@@ -681,6 +688,7 @@ const getAppDevDesignationTimesheetsReport = async (req, res) => {
       success: true,
       filter: {
         applied: {
+          designation: APP_DEV_DESIGNATION,
           employee_id: employeeIdFilter || null,
           project_name: projectNameFilter || null,
           projectcategory_name: categoryNameFilter || null,
@@ -714,11 +722,11 @@ const getProjectWiseSummary = async (req, res) => {
       });
     }
 
-    // ─── 2. Fetch HRMS Employees (NO eligibility filter) ─────────────────
+    // ─── 2. Fetch Application Development employees ──────────────────────
     const allEmployees = await fetchAllEmployeesFromHrms();
+    const appDevEmployees = allEmployees.filter(isAppDevEmployee);
 
-    // Include every employee with an ID — no dept/status/designation filter
-    const empIds = allEmployees
+    const empIds = appDevEmployees
       .map((e) => String(e.Employee_ID || '').trim())
       .filter(Boolean);
 
@@ -895,10 +903,11 @@ const getResourceBreakdown = async (req, res) => {
       });
     }
 
-    // ─── 2. Fetch HRMS Employees (NO eligibility filter) ─────────────────
+    // ─── 2. Fetch Application Development employees ──────────────────────
     const allEmployees = await fetchAllEmployeesFromHrms();
+    const appDevEmployees = allEmployees.filter(isAppDevEmployee);
 
-    const empIds = allEmployees
+    const empIds = appDevEmployees
       .map((e) => String(e.Employee_ID || '').trim())
       .filter(Boolean);
 
@@ -912,7 +921,7 @@ const getResourceBreakdown = async (req, res) => {
 
     // Map for quick name lookup
     const hrmsById = new Map();
-    for (const e of allEmployees) {
+    for (const e of appDevEmployees) {
       const id = String(e.Employee_ID || '').trim();
       if (id) hrmsById.set(id, e);
     }
@@ -1547,13 +1556,15 @@ const getEmployeeCategoryTimesheetDetails = async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 const getMissingTimesheetWeeks = async (req, res) => {
   try {
-    // ─── 1. Fetch HRMS employees (no eligibility filter) ─────────────────
+    // ─── 1. Fetch Application Development employees ──────────────────────
     const allEmployees = await fetchAllEmployeesFromHrms();
 
     const employees = allEmployees
+      .filter(isAppDevEmployee)
       .map((e) => ({
         employee_id: String(e.Employee_ID || '').trim(),
         employee_name: e.Employee_Name || null,
+        designation: e.Employee_Designation || null,
       }))
       .filter((e) => e.employee_id);
 
@@ -1608,6 +1619,7 @@ const getMissingTimesheetWeeks = async (req, res) => {
     if (employees.length === 0) {
       return res.status(200).json({
         success: true,
+        designation: APP_DEV_DESIGNATION,
         today: formatYMD(todayMidnight),
         cycle: { week_start: formatYMD(currentMonday), week_end: formatYMD(currentSunday) },
         totalRecords: 0,
@@ -1752,6 +1764,7 @@ const getMissingTimesheetWeeks = async (req, res) => {
     // ─── 6. Response ─────────────────────────────────────────────────────
     return res.status(200).json({
       success: true,
+      designation: APP_DEV_DESIGNATION,
       today: formatYMD(todayMidnight),
       cycle: {
         week_start: formatYMD(currentMonday),
